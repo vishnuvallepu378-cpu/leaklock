@@ -1,5 +1,8 @@
 {
   "name": "Leak Lock",
   "description": "A Privacy-Preserving Framework for Cumulative Information Leakage Detection and Control in Repeated Query Systems",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

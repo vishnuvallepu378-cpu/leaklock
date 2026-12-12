@@ -352,8 +352,8 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                 </button>
               </div>
               <p className="mt-1 text-xs text-slate-500">
-                Only an Administrator can change account passcodes. Submit a reset request or recover
-                an Administrator account with the Server Admin Passcode.
+                Only an Administrator can change account passcodes. Submit a reset request or set
+                a User / Admin passcode using the Server Admin Passcode.
               </p>
 
               <div className="mt-4 flex gap-2 border-b border-slate-200 text-xs font-medium">
@@ -386,7 +386,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                         : 'border-transparent text-slate-500 hover:text-slate-800'
                     }`}
                   >
-                    Admin Recovery
+                    Set User / Admin Passcode
                   </button>
                 )}
               </div>
@@ -411,7 +411,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 {mode === 'forgot' && forgotTab === 'admin-recover'
-                  ? 'Administrator Email'
+                  ? 'Account Email (User or Admin)'
                   : 'Email Address'}
               </label>
               <input
@@ -443,7 +443,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block text-xs font-medium text-slate-700">
-                    {mode === 'forgot' ? 'New Administrator Passcode' : 'Passcode'}
+                    {mode === 'forgot' ? 'New Account Passcode' : 'Passcode'}
                   </label>
                   {mode === 'login' && (
                     <button
@@ -544,7 +544,7 @@ export function AuthViews({ onAuthenticated }: AuthViewsProps) {
                       ? 'Claim Administrator Access'
                       : forgotTab === 'request'
                         ? 'Submit Reset Request'
-                        : 'Recover Administrator Passcode'}
+                        : 'Update User / Admin Passcode'}
             </button>
           </form>
 

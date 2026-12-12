@@ -495,4 +495,39 @@ test('14. Analyst Forgot Password submits request to Admin queue and Admin recov
     body: { email: adminEmail, password: 'AdminRecovered#2026' },
   });
   assert.equal(adminLogin.status, 200);
+
+  const badUserReset = await reqJson('/api/auth/admin-recover-passcode', {
+    method: 'POST',
+    body: {
+      encodedPayload: encodeB64({
+        email: userEmail,
+        passcode: 'WrongServerPasscode',
+        newPassword: 'UserForgotReset#2026',
+      }),
+    },
+  });
+  assert.equal(badUserReset.status, 401);
+
+  const userForgotReset = await reqJson<{ ok: boolean; role: string }>(
+    '/api/auth/admin-recover-passcode',
+    {
+      method: 'POST',
+      body: {
+        encodedPayload: encodeB64({
+          email: userEmail,
+          passcode: 'RotatedServerPass#77',
+          newPassword: 'UserForgotReset#2026',
+        }),
+      },
+    }
+  );
+  assert.equal(userForgotReset.status, 200);
+  assert.equal(userForgotReset.data.ok, true);
+  assert.equal(userForgotReset.data.role, 'User');
+
+  const userLoginAfterReset = await reqJson<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: { email: userEmail, password: 'UserForgotReset#2026' },
+  });
+  assert.equal(userLoginAfterReset.status, 200);
 });

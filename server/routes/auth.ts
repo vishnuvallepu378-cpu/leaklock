@@ -514,7 +514,7 @@ router.post('/request-passcode-reset', (req, res) => {
 router.post('/admin-recover-passcode', (req, res) => {
   const { email, passcode, newPassword } = req.body ?? {};
   if (typeof email !== 'string' || !EMAIL_RE.test(email.trim().toLowerCase())) {
-    res.status(400).json({ error: 'Enter a valid Administrator email address.' });
+    res.status(400).json({ error: 'Enter a valid account email address.' });
     return;
   }
   if (typeof newPassword !== 'string' || newPassword.length < 8) {
@@ -538,17 +538,17 @@ router.post('/admin-recover-passcode', (req, res) => {
   }
 
   const normalizedEmail = email.trim().toLowerCase();
-  const adminUser = db
+  const targetUser = db
     .prepare(
       `SELECT u.id, u.is_active, r.name as role
        FROM users u
        INNER JOIN roles r ON r.id = u.role_id
        WHERE u.email = ?`
     )
-    .get(normalizedEmail) as { id: number; is_active: number; role: string } | undefined;
+    .get(normalizedEmail) as { id: number; is_active: number; role: 'Admin' | 'User' } | undefined;
 
-  if (!adminUser || !adminUser.is_active || adminUser.role !== 'Admin') {
-    res.status(401).json({ error: 'Only an active Administrator account can recover access using the Server Admin Passcode.' });
+  if (!targetUser || !targetUser.is_active) {
+    res.status(404).json({ error: 'No active account found for that email address.' });
     return;
   }
 
@@ -557,19 +557,27 @@ router.post('/admin-recover-passcode', (req, res) => {
   try {
     db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
       nextHash,
-      adminUser.id
+      targetUser.id
     );
     db.prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(
-      adminUser.id
+      targetUser.id
     );
     db.prepare(
       `UPDATE passcode_reset_requests SET status = 'Resolved', resolved_by = ?, resolved_at = datetime('now')
        WHERE user_id = ? AND status = 'Pending'`
-    ).run(adminUser.id, adminUser.id);
+    ).run(targetUser.id, targetUser.id);
     appendAuditLog(db, {
-      userId: adminUser.id,
-      action: 'ADMIN_PASSCODE_RECOVERED',
-      details: { outcome: 'Success', email: normalizedEmail, ip: req.ip || 'unknown' },
+      userId: targetUser.id,
+      action:
+        targetUser.role === 'Admin'
+          ? 'ADMIN_PASSCODE_RECOVERED'
+          : 'USER_PASSCODE_RESET_WITH_ADMIN_PASSCODE',
+      details: {
+        outcome: 'Success',
+        email: normalizedEmail,
+        role: targetUser.role,
+        ip: req.ip || 'unknown',
+      },
     });
     db.exec('COMMIT');
   } catch (err) {
@@ -579,7 +587,8 @@ router.post('/admin-recover-passcode', (req, res) => {
 
   res.json({
     ok: true,
-    message: 'Administrator passcode updated. Sign in with your new passcode.',
+    role: targetUser.role,
+    message: `${targetUser.role === 'Admin' ? 'Administrator' : 'User'} passcode updated. Sign in with your new passcode.`,
   });
 });
 
