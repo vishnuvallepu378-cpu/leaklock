@@ -1,4 +1,15 @@
 -- Leak Lock SQLite Reference Schema
+CREATE TABLE IF NOT EXISTS branches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL UNIQUE,
+  server_admin_passcode_hash TEXT,
+  server_admin_passcode_fp TEXT UNIQUE,
+  db_connection_name TEXT NOT NULL DEFAULT 'leaklock.db',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS roles (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL UNIQUE,
@@ -8,10 +19,12 @@ CREATE TABLE IF NOT EXISTS roles (
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT UNIQUE,
   full_name TEXT NOT NULL,
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT,
   role_id INTEGER NOT NULL,
+  branch_id INTEGER NOT NULL DEFAULT 1,
   auth_provider TEXT NOT NULL DEFAULT 'local',
   google_sub TEXT UNIQUE,
   is_active INTEGER NOT NULL DEFAULT 1,
@@ -20,7 +33,8 @@ CREATE TABLE IF NOT EXISTS users (
   avatar_url TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-  FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE RESTRICT
+  FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE RESTRICT,
+  FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE RESTRICT
 );
 
 CREATE TABLE IF NOT EXISTS user_sessions (
