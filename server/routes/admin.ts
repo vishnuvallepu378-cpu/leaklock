@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { getDb } from '../db.ts';
 import { requireAdmin, requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { appendAuditLog, getSanitizedAuditLogs, verifyAuditHashChain } from '../services/auditLogger.ts';
@@ -7,7 +7,7 @@ import { hashPassword } from '../services/crypto.ts';
 const router = Router();
 router.use(requireAuth, requireAdmin);
 
-router.get('/overview', (_req, res) => {
+router.get('/overview', (_req: AuthRequest, res: Response) => {
   const db = getDb();
 
   const userStats = db
@@ -111,9 +111,9 @@ router.get('/overview', (_req, res) => {
   });
 });
 
-router.patch('/users/:id/status', (req: AuthRequest, res) => {
-  const targetUserId = Number(req.params.id);
-  const { isActive } = req.body ?? {};
+router.patch('/users/:id/status', (req: AuthRequest, res: Response) => {
+  const targetUserId = Number((req as AuthRequest & { params: { id: string } }).params.id);
+  const { isActive } = (req as AuthRequest & { body?: { isActive?: boolean } }).body ?? {};
   if (!Number.isInteger(targetUserId) || targetUserId <= 0 || typeof isActive !== 'boolean') {
     res.status(400).json({ error: 'Valid user ID and boolean isActive are required.' });
     return;
@@ -147,7 +147,7 @@ router.patch('/users/:id/status', (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-router.patch('/users/:id/role', (req: AuthRequest, res) => {
+router.patch('/users/:id/role', (req: AuthRequest, res: Response) => {
   const targetUserId = Number(req.params.id);
   const { role } = req.body ?? {};
   if (!Number.isInteger(targetUserId) || targetUserId <= 0 || (role !== 'Admin' && role !== 'User')) {

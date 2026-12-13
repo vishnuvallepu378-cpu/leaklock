@@ -4,12 +4,13 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "python -m uvicorn server_py.main:app --reload --host 0.0.0.0 --port 3000",
     "build": "vite build",
-    "start": "tsx server.ts",
+    "start": "python -m uvicorn server_py.main:app --host 0.0.0.0 --port 3000",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "python -c \"import shutil; shutil.rmtree('dist', ignore_errors=True)\"",
+    "lint": "tsc --noEmit",
+    "server:install": "python -m pip install -r requirements.txt"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",
@@ -17,7 +18,7 @@
     "@vitejs/plugin-react": "^6.3.1",
     "chart.js": "^4.6.3",
     "dotenv": "^17.4.2",
-    "express": "^4.22.3",
+    "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.43.0",
     "react": "^19.3.1",
@@ -32,7 +33,6 @@
     "autoprefixer": "^10.7.1",
     "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.5",
-    "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }
 }
