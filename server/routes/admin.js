@@ -1,98 +1,120 @@
-import { Router, type Request, type Response } from 'express';
-import { getDb } from '../db.ts';
-import { requireAdmin, requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { appendAuditLog, getSanitizedAuditLogs, verifyAuditHashChain } from '../services/auditLogger.ts';
-import { hashPassword } from '../services/crypto.ts';
+import { Router } from 'express';
+import { getActiveDbStatus, getDb, switchSqliteDbFile } from '../db.js';
+import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import { appendAuditLog, getSanitizedAuditLogs, verifyAuditHashChain } from '../services/auditLogger.js';
+import { hashPassword } from '../services/crypto.js';
+import { branchPasscodeFingerprint } from '../services/passcode.js';
 
 const router = Router();
 router.use(requireAuth, requireAdmin);
 
-router.get('/overview', (_req: AuthRequest, res: Response) => {
+const BRANCH_CODE_RE = /^[a-z0-9][a-z0-9_-]{1,30}$/;
+
+router.get('/overview', (req, res) => {
   const db = getDb();
+  const branchId = req.auth.branchId;
 
   const userStats = db
     .prepare(
-      `SELECT COUNT(*) as totalUsers,
-              COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) as activeUsers
-       FROM users`
+      `SELECT COUNT(*) AS totalUsers,
+              COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS activeUsers
+       FROM users
+       WHERE branch_id = ?`
     )
-    .get() as { totalUsers: number; activeUsers: number };
+    .get(branchId);
 
   const queryStats = db
     .prepare(
-      `SELECT COUNT(*) as totalQueries,
-              COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) as allowedQueries,
-              COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) as blockedQueries
-       FROM queries
-       WHERE deleted_at IS NULL`
+      `SELECT COUNT(*) AS totalQueries,
+              COALESCE(SUM(CASE WHEN q.status = 'Allowed' THEN 1 ELSE 0 END), 0) AS allowedQueries,
+              COALESCE(SUM(CASE WHEN q.status = 'Blocked' THEN 1 ELSE 0 END), 0) AS blockedQueries
+       FROM queries q
+       INNER JOIN users u ON u.id = q.user_id
+       WHERE u.branch_id = ? AND q.deleted_at IS NULL`
     )
-    .get() as { totalQueries: number; allowedQueries: number; blockedQueries: number };
+    .get(branchId);
 
   const leakageStats = db
-    .prepare(`SELECT COUNT(*) as alertCount FROM leakage_alerts`)
-    .get() as { alertCount: number };
+    .prepare(
+      `SELECT COUNT(*) AS alertCount
+       FROM leakage_alerts a
+       INNER JOIN users u ON u.id = a.user_id
+       WHERE u.branch_id = ?`
+    )
+    .get(branchId);
 
   const budgetStats = db
     .prepare(
-      `SELECT COALESCE(SUM(total_epsilon), 0) as totalAllocated,
-              COALESCE(SUM(used_epsilon), 0) as totalConsumed
-       FROM privacy_budgets`
+      `SELECT COALESCE(SUM(pb.total_epsilon), 0) AS totalAllocated,
+              COALESCE(SUM(pb.used_epsilon), 0) AS totalConsumed
+       FROM privacy_budgets pb
+       INNER JOIN users u ON u.id = pb.user_id
+       WHERE u.branch_id = ?`
     )
-    .get() as { totalAllocated: number; totalConsumed: number };
+    .get(branchId);
 
   const users = db
     .prepare(
-      `SELECT u.id, u.full_name as fullName, u.email, r.name as role, u.auth_provider as authProvider,
-              u.is_active as isActive, u.email_verified as emailVerified, u.created_at as createdAt,
-              pb.total_epsilon as totalEpsilon, pb.used_epsilon as usedEpsilon,
-              (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.deleted_at IS NULL) as queryCount,
-              (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.status = 'Blocked' AND q.deleted_at IS NULL) as blockedCount
+      `SELECT u.id, u.username, u.full_name AS fullName, u.email, r.name AS role, u.auth_provider AS authProvider,
+              u.is_active AS isActive, u.email_verified AS emailVerified, u.created_at AS createdAt,
+              u.branch_id AS branchId, b.name AS branchName, b.code AS branchCode,
+              pb.total_epsilon AS totalEpsilon, pb.used_epsilon AS usedEpsilon,
+              (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.deleted_at IS NULL) AS queryCount,
+              (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.status = 'Blocked' AND q.deleted_at IS NULL) AS blockedCount
        FROM users u
        INNER JOIN roles r ON r.id = u.role_id
+       INNER JOIN branches b ON b.id = u.branch_id
        LEFT JOIN privacy_budgets pb ON pb.user_id = u.id
+       WHERE u.branch_id = ?
        ORDER BY u.id ASC`
     )
-    .all();
+    .all(branchId);
 
   const recentActivity = db
     .prepare(
-      `SELECT q.id, u.email as userEmail, q.dataset_name as datasetName, q.operation_type as operationType,
-              q.target_attribute as targetAttribute, q.status, q.similarity_score as similarityScore,
-              q.risk_score as riskScore, q.risk_level as riskLevel, q.epsilon_cost as epsilonCost,
-              q.block_reason as blockReason, q.created_at as createdAt
+      `SELECT q.id, u.email AS userEmail, q.dataset_name AS datasetName, q.operation_type AS operationType,
+              q.target_attribute AS targetAttribute, q.status, q.similarity_score AS similarityScore,
+              q.risk_score AS riskScore, q.risk_level AS riskLevel, q.epsilon_cost AS epsilonCost,
+              q.block_reason AS blockReason, q.created_at AS createdAt
        FROM queries q
        INNER JOIN users u ON u.id = q.user_id
-       WHERE q.deleted_at IS NULL
+       WHERE u.branch_id = ? AND q.deleted_at IS NULL
        ORDER BY q.id DESC
        LIMIT 40`
     )
-    .all();
+    .all(branchId);
 
   const recentAlerts = db
     .prepare(
-      `SELECT a.id, u.email as userEmail, a.query_id as queryId, a.alert_type as alertType,
-              a.severity, a.description, a.recommended_action as recommendedAction, a.created_at as createdAt
+      `SELECT a.id, u.email AS userEmail, a.query_id AS queryId, a.alert_type AS alertType,
+              a.severity, a.description, a.recommended_action AS recommendedAction, a.created_at AS createdAt
        FROM leakage_alerts a
        INNER JOIN users u ON u.id = a.user_id
+       WHERE u.branch_id = ?
        ORDER BY a.id DESC
        LIMIT 30`
     )
-    .all();
+    .all(branchId);
 
   const passcodeRequests = db
     .prepare(
-      `SELECT pr.id, pr.user_id as userId, u.email as userEmail, u.full_name as userName, r.name as role,
-              pr.reason, pr.created_at as createdAt
+      `SELECT pr.id, pr.user_id AS userId, u.email AS userEmail, u.full_name AS userName, r.name AS role,
+              pr.reason, pr.created_at AS createdAt
        FROM passcode_reset_requests pr
        INNER JOIN users u ON u.id = pr.user_id
        INNER JOIN roles r ON r.id = u.role_id
-       WHERE pr.status = 'Pending'
+       WHERE u.branch_id = ? AND pr.status = 'Pending'
        ORDER BY pr.id DESC
        LIMIT 30`
     )
-    .all();
+    .all(branchId);
 
   res.json({
+    branch: {
+      id: branchId,
+      name: req.auth.branchName,
+      code: req.auth.branchCode,
+    },
     kpis: {
       totalUsers: userStats.totalUsers,
       activeUsers: userStats.activeUsers,
@@ -111,24 +133,24 @@ router.get('/overview', (_req: AuthRequest, res: Response) => {
   });
 });
 
-router.patch('/users/:id/status', (req: AuthRequest, res: Response) => {
-  const targetUserId = Number((req as AuthRequest & { params: { id: string } }).params.id);
-  const { isActive } = (req as AuthRequest & { body?: { isActive?: boolean } }).body ?? {};
+router.patch('/users/:id/status', (req, res) => {
+  const targetUserId = Number(req.params.id);
+  const { isActive } = req.body ?? {};
   if (!Number.isInteger(targetUserId) || targetUserId <= 0 || typeof isActive !== 'boolean') {
     res.status(400).json({ error: 'Valid user ID and boolean isActive are required.' });
     return;
   }
-  if (targetUserId === req.auth!.id && !isActive) {
+  if (targetUserId === req.auth.id && !isActive) {
     res.status(400).json({ error: 'Administrators cannot deactivate their own active session account.' });
     return;
   }
 
   const db = getDb();
   const result = db
-    .prepare(`UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ?`)
-    .run(isActive ? 1 : 0, targetUserId);
+    .prepare(`UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ? AND branch_id = ?`)
+    .run(isActive ? 1 : 0, targetUserId, req.auth.branchId);
   if (result.changes === 0) {
-    res.status(404).json({ error: 'User not found.' });
+    res.status(404).json({ error: 'User not found in your branch.' });
     return;
   }
 
@@ -139,7 +161,7 @@ router.patch('/users/:id/status', (req: AuthRequest, res: Response) => {
   }
 
   appendAuditLog(db, {
-    userId: req.auth!.id,
+    userId: req.auth.id,
     action: isActive ? 'ADMIN_USER_ACTIVATED' : 'ADMIN_USER_DEACTIVATED',
     details: { outcome: 'Updated', targetUserId, ip: req.ip || 'unknown' },
   });
@@ -147,35 +169,35 @@ router.patch('/users/:id/status', (req: AuthRequest, res: Response) => {
   res.json({ ok: true });
 });
 
-router.patch('/users/:id/role', (req: AuthRequest, res: Response) => {
+router.patch('/users/:id/role', (req, res) => {
   const targetUserId = Number(req.params.id);
   const { role } = req.body ?? {};
   if (!Number.isInteger(targetUserId) || targetUserId <= 0 || (role !== 'Admin' && role !== 'User')) {
     res.status(400).json({ error: 'Valid user ID and role ("Admin" or "User") are required.' });
     return;
   }
-  if (targetUserId === req.auth!.id && role !== 'Admin') {
+  if (targetUserId === req.auth.id && role !== 'Admin') {
     res.status(400).json({ error: 'Administrators cannot demote themselves while signed in.' });
     return;
   }
 
   const db = getDb();
-  const roleRow = db.prepare(`SELECT id FROM roles WHERE name = ?`).get(role) as { id: number } | undefined;
+  const roleRow = db.prepare(`SELECT id FROM roles WHERE name = ?`).get(role);
   if (!roleRow) {
     res.status(400).json({ error: 'Role not found.' });
     return;
   }
 
   const result = db
-    .prepare(`UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ?`)
-    .run(roleRow.id, targetUserId);
+    .prepare(`UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ? AND branch_id = ?`)
+    .run(roleRow.id, targetUserId, req.auth.branchId);
   if (result.changes === 0) {
-    res.status(404).json({ error: 'User not found.' });
+    res.status(404).json({ error: 'User not found in your branch.' });
     return;
   }
 
   appendAuditLog(db, {
-    userId: req.auth!.id,
+    userId: req.auth.id,
     action: 'ADMIN_ROLE_ASSIGNED',
     details: { outcome: 'Updated', targetUserId, newRole: role, ip: req.ip || 'unknown' },
   });
@@ -183,7 +205,7 @@ router.patch('/users/:id/role', (req: AuthRequest, res: Response) => {
   res.json({ ok: true });
 });
 
-router.patch('/users/:id/budget', (req: AuthRequest, res) => {
+router.patch('/users/:id/budget', (req, res) => {
   const targetUserId = Number(req.params.id);
   const { totalEpsilon } = req.body ?? {};
   const val = Number(totalEpsilon);
@@ -194,10 +216,15 @@ router.patch('/users/:id/budget', (req: AuthRequest, res) => {
 
   const db = getDb();
   const current = db
-    .prepare(`SELECT total_epsilon, used_epsilon FROM privacy_budgets WHERE user_id = ?`)
-    .get(targetUserId) as { total_epsilon: number; used_epsilon: number } | undefined;
+    .prepare(
+      `SELECT pb.total_epsilon, pb.used_epsilon
+       FROM privacy_budgets pb
+       INNER JOIN users u ON u.id = pb.user_id
+       WHERE pb.user_id = ? AND u.branch_id = ?`
+    )
+    .get(targetUserId, req.auth.branchId);
   if (!current) {
-    res.status(404).json({ error: 'Privacy budget record not found.' });
+    res.status(404).json({ error: 'Privacy budget record not found in your branch.' });
     return;
   }
   if (val < current.used_epsilon) {
@@ -211,7 +238,7 @@ router.patch('/users/:id/budget', (req: AuthRequest, res) => {
   );
 
   appendAuditLog(db, {
-    userId: req.auth!.id,
+    userId: req.auth.id,
     action: 'ADMIN_PRIVACY_BUDGET_ADJUSTED',
     details: { outcome: 'Updated', targetUserId, newTotalEpsilon: val, ip: req.ip || 'unknown' },
   });
@@ -219,7 +246,7 @@ router.patch('/users/:id/budget', (req: AuthRequest, res) => {
   res.json({ ok: true });
 });
 
-router.post('/users/:id/passcode', (req: AuthRequest, res) => {
+router.post('/users/:id/passcode', (req, res) => {
   const targetUserId = Number(req.params.id);
   const { newPasscode } = req.body ?? {};
   if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
@@ -236,11 +263,9 @@ router.post('/users/:id/passcode', (req: AuthRequest, res) => {
   }
 
   const db = getDb();
-  const target = db.prepare(`SELECT id, email FROM users WHERE id = ?`).get(targetUserId) as
-    | { id: number; email: string }
-    | undefined;
+  const target = db.prepare(`SELECT id, email FROM users WHERE id = ? AND branch_id = ?`).get(targetUserId, req.auth.branchId);
   if (!target) {
-    res.status(404).json({ error: 'User not found.' });
+    res.status(404).json({ error: 'User not found in your branch.' });
     return;
   }
 
@@ -251,7 +276,7 @@ router.post('/users/:id/passcode', (req: AuthRequest, res) => {
       nextHash,
       targetUserId
     );
-    if (targetUserId !== req.auth!.id) {
+    if (targetUserId !== req.auth.id) {
       db.prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(
         targetUserId
       );
@@ -260,9 +285,9 @@ router.post('/users/:id/passcode', (req: AuthRequest, res) => {
       `UPDATE passcode_reset_requests
        SET status = 'Resolved', resolved_by = ?, resolved_at = datetime('now')
        WHERE user_id = ? AND status = 'Pending'`
-    ).run(req.auth!.id, targetUserId);
+    ).run(req.auth.id, targetUserId);
     appendAuditLog(db, {
-      userId: req.auth!.id,
+      userId: req.auth.id,
       action: 'ADMIN_USER_PASSCODE_CHANGED',
       details: { outcome: 'Updated', targetUserId, targetEmail: target.email, ip: req.ip || 'unknown' },
     });
@@ -275,7 +300,7 @@ router.post('/users/:id/passcode', (req: AuthRequest, res) => {
   res.json({ ok: true, message: `Passcode updated for ${target.email}.` });
 });
 
-router.post('/passcode-requests/:id/dismiss', (req: AuthRequest, res) => {
+router.post('/passcode-requests/:id/dismiss', (req, res) => {
   const reqId = Number(req.params.id);
   if (!Number.isInteger(reqId) || reqId <= 0) {
     res.status(400).json({ error: 'Valid request ID is required.' });
@@ -288,33 +313,42 @@ router.post('/passcode-requests/:id/dismiss', (req: AuthRequest, res) => {
        SET status = 'Dismissed', resolved_by = ?, resolved_at = datetime('now')
        WHERE id = ? AND status = 'Pending'`
     )
-    .run(req.auth!.id, reqId);
+    .run(req.auth.id, reqId);
   if (result.changes === 0) {
     res.status(404).json({ error: 'Pending passcode reset request not found.' });
     return;
   }
   appendAuditLog(db, {
-    userId: req.auth!.id,
+    userId: req.auth.id,
     action: 'ADMIN_PASSCODE_REQUEST_DISMISSED',
     details: { outcome: 'Dismissed', requestId: reqId, ip: req.ip || 'unknown' },
   });
   res.json({ ok: true });
 });
 
-router.get('/settings/admin-passcode', (_req, res) => {
+router.get('/settings/admin-passcode', (req, res) => {
   const db = getDb();
-  const row = db
+  const branchId = req.auth.branchId;
+  const branchRow = db
+    .prepare(`SELECT id, name, code, server_admin_passcode_hash, updated_at FROM branches WHERE id = ?`)
+    .get(branchId);
+
+  const globalRow = db
     .prepare(`SELECT updated_at FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'`)
-    .get() as { updated_at: string } | undefined;
+    .get();
 
   res.json({
+    branchId,
+    branchName: branchRow?.name || req.auth.branchName,
+    branchCode: branchRow?.code || req.auth.branchCode,
     envPasscodeActive: Boolean(process.env.LEAKLOCK_ADMIN_PASSCODE?.trim()),
-    dbPasscodeSet: Boolean(row),
-    updatedAt: row?.updated_at || null,
+    dbPasscodeSet: Boolean(branchRow?.server_admin_passcode_hash || globalRow),
+    branchPasscodeSet: Boolean(branchRow?.server_admin_passcode_hash),
+    updatedAt: branchRow?.server_admin_passcode_hash ? branchRow.updated_at : globalRow?.updated_at || null,
   });
 });
 
-router.post('/settings/admin-passcode', (req: AuthRequest, res) => {
+router.post('/settings/admin-passcode', (req, res) => {
   const { newPasscode } = req.body ?? {};
   if (typeof newPasscode !== 'string' || newPasscode.trim().length < 8) {
     res.status(400).json({ error: 'Server Admin Passcode must be at least 8 characters long.' });
@@ -322,41 +356,201 @@ router.post('/settings/admin-passcode', (req: AuthRequest, res) => {
   }
 
   const db = getDb();
-  const passcodeHash = hashPassword(newPasscode.trim());
+  const branchId = req.auth.branchId;
+  const trimmed = newPasscode.trim();
+  const fp = branchPasscodeFingerprint(db, trimmed);
+  const conflict = db
+    .prepare(`SELECT id, name FROM branches WHERE server_admin_passcode_fp = ? AND id != ?`)
+    .get(fp, branchId);
+
+  if (conflict) {
+    res.status(409).json({ error: `That Server Admin Passcode is already used by branch "${conflict.name}".` });
+    return;
+  }
+
+  const passcodeHash = hashPassword(trimmed);
   db.prepare(
-    `INSERT INTO system_settings (setting_key, setting_value, updated_at)
-     VALUES ('admin_setup_passcode_hash', ?, datetime('now'))
-     ON CONFLICT(setting_key) DO UPDATE SET
-       setting_value = excluded.setting_value,
-       updated_at = datetime('now')`
-  ).run(passcodeHash);
+    `UPDATE branches SET server_admin_passcode_hash = ?, server_admin_passcode_fp = ?, updated_at = datetime('now') WHERE id = ?`
+  ).run(passcodeHash, fp, branchId);
 
   appendAuditLog(db, {
-    userId: req.auth!.id,
-    action: 'ADMIN_SETUP_PASSCODE_UPDATED',
-    details: { outcome: 'Updated', ip: req.ip || 'unknown' },
+    userId: req.auth.id,
+    action: 'BRANCH_ADMIN_PASSCODE_UPDATED',
+    details: { outcome: 'Updated', branchId, ip: req.ip || 'unknown' },
   });
 
   res.json({
     ok: true,
     envPasscodeActive: Boolean(process.env.LEAKLOCK_ADMIN_PASSCODE?.trim()),
     dbPasscodeSet: true,
-    message: 'Server Admin Passcode updated. The new passcode is now active.',
+    branchPasscodeSet: true,
+    message: `Unique Server Admin Passcode updated for ${req.auth.branchName}.`,
   });
 });
 
-router.get('/audit-logs', (_req: AuthRequest, res) => {
+router.post('/settings/admin-passcode/reset', (req, res) => {
+  const db = getDb();
+  const branchId = req.auth.branchId;
+  db.prepare(
+    `UPDATE branches SET server_admin_passcode_hash = NULL, server_admin_passcode_fp = NULL, updated_at = datetime('now') WHERE id = ?`
+  ).run(branchId);
+  db.prepare(`DELETE FROM system_settings WHERE setting_key = 'admin_setup_passcode_hash'`).run();
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'ADMIN_SETUP_PASSCODE_RESET',
+    details: { outcome: 'ResetToDefault', branchId, ip: req.ip || 'unknown' },
+  });
+
+  res.json({
+    ok: true,
+    envPasscodeActive: Boolean(process.env.LEAKLOCK_ADMIN_PASSCODE?.trim()),
+    dbPasscodeSet: false,
+    branchPasscodeSet: false,
+    message: 'Branch Server Admin Passcode cleared.',
+  });
+});
+
+router.get('/branches', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT b.id, b.name, b.code, b.db_connection_name AS dbConnectionName,
+              CASE WHEN b.server_admin_passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS hasUniquePasscode,
+              b.created_at AS createdAt, b.updated_at AS updatedAt,
+              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id) AS userCount
+       FROM branches b
+       ORDER BY b.id ASC`
+    )
+    .all();
+
+  res.json({ branches: rows });
+});
+
+router.post('/branches', (req, res) => {
+  const body = req.body ?? {};
+  const name = String(body.name || '').trim();
+  if (name.length < 2 || name.length > 80) {
+    res.status(400).json({ error: 'Branch name must be 2-80 characters.' });
+    return;
+  }
+
+  const code = String(body.code || name)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 30);
+
+  if (!BRANCH_CODE_RE.test(code)) {
+    res.status(400).json({ error: 'Invalid branch code.' });
+    return;
+  }
+
+  const serverAdminPasscode = String(body.serverAdminPasscode || '').trim();
+  if (serverAdminPasscode.length < 8) {
+    res.status(400).json({ error: 'Unique Server Admin Passcode >=8 characters is required.' });
+    return;
+  }
+
+  const db = getDb();
+  if (db.prepare(`SELECT id FROM branches WHERE code = ?`).get(code)) {
+    res.status(409).json({ error: `Branch code "${code}" already exists.` });
+    return;
+  }
+
+  const fp = branchPasscodeFingerprint(db, serverAdminPasscode);
+  const dup = db.prepare(`SELECT id, name FROM branches WHERE server_admin_passcode_fp = ?`).get(fp);
+  if (dup) {
+    res.status(409).json({ error: `That Server Admin Passcode is already assigned to branch "${dup.name}".` });
+    return;
+  }
+
+  let dbConnectionName = String(body.dbConnectionName || 'leaklock.db').trim();
+  if (!/^[a-zA-Z0-9_-]{2,48}\.(db|duckdb)$/.test(dbConnectionName)) {
+    dbConnectionName = 'leaklock.db';
+  }
+
+  const info = db
+    .prepare(
+      `INSERT INTO branches (name, code, server_admin_passcode_hash, server_admin_passcode_fp, db_connection_name)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(name, code, hashPassword(serverAdminPasscode), fp, dbConnectionName);
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'ADMIN_BRANCH_CREATED',
+    details: { outcome: 'Created', branchCode: code, ip: req.ip || 'unknown' },
+  });
+
+  res.status(201).json({
+    ok: true,
+    branch: {
+      id: Number(info.lastInsertRowid),
+      name,
+      code,
+      dbConnectionName,
+      hasUniquePasscode: 1,
+    },
+  });
+});
+
+router.get('/database', (_req, res) => {
+  res.json({ status: getActiveDbStatus() });
+});
+
+router.post('/database/test', (req, res) => {
+  const db = getDb();
+  const status = getActiveDbStatus();
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'ADMIN_DB_CONNECTION_TESTED',
+    details: { outcome: 'Connected', fileName: status.fileName, ip: req.ip || 'unknown' },
+  });
+  res.json({
+    ok: true,
+    status,
+    message: `Database connection verified (${status.latencyMs} ms).`,
+  });
+});
+
+router.post('/database/connect', (req, res) => {
+  const fileName = String(req.body?.fileName || '').trim();
+  try {
+    const status = switchSqliteDbFile(fileName, req.auth.id);
+    const db = getDb();
+    db.prepare(`UPDATE branches SET db_connection_name = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      status.fileName,
+      req.auth.branchId
+    );
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'ADMIN_DB_CONNECTION_SWITCHED',
+      details: { outcome: 'Connected', fileName: status.fileName, ip: req.ip || 'unknown' },
+    });
+    res.json({
+      ok: true,
+      status,
+      message: `Connected to database ${status.fileName}.`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to switch database.' });
+  }
+});
+
+router.get('/audit-logs', (_req, res) => {
   const db = getDb();
   const logs = getSanitizedAuditLogs(db, 100);
   const verification = verifyAuditHashChain(db);
   res.json({ logs, verification });
 });
 
-router.post('/audit-logs/verify', (req: AuthRequest, res) => {
+router.post('/audit-logs/verify', (req, res) => {
   const db = getDb();
   const verification = verifyAuditHashChain(db);
   appendAuditLog(db, {
-    userId: req.auth!.id,
+    userId: req.auth.id,
     action: 'AUDIT_INTEGRITY_VERIFICATION',
     details: {
       outcome: verification.valid ? 'Verified' : 'TamperDetected',
@@ -367,22 +561,22 @@ router.post('/audit-logs/verify', (req: AuthRequest, res) => {
   res.json({ verification });
 });
 
-router.get('/report', (req: AuthRequest, res) => {
+router.get('/report', (req, res) => {
   const db = getDb();
   const verification = verifyAuditHashChain(db);
   const overview = db
     .prepare(
-      `SELECT COUNT(*) as totalQueries,
-              COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) as allowedQueries,
-              COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) as blockedQueries,
-              COALESCE(ROUND(AVG(risk_score), 2), 0) as meanRiskScore
+      `SELECT COUNT(*) AS totalQueries,
+              COALESCE(SUM(CASE WHEN status = 'Allowed' THEN 1 ELSE 0 END), 0) AS allowedQueries,
+              COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) AS blockedQueries,
+              COALESCE(ROUND(AVG(risk_score), 2), 0) AS meanRiskScore
        FROM queries
        WHERE deleted_at IS NULL`
     )
     .get();
 
   appendAuditLog(db, {
-    userId: req.auth!.id,
+    userId: req.auth.id,
     action: 'ADMIN_REPORT_EXPORTED',
     details: { outcome: 'Exported', ip: req.ip || 'unknown' },
   });
@@ -395,7 +589,7 @@ router.get('/report', (req: AuthRequest, res) => {
   });
 });
 
-router.get('/queries/history', (req: AuthRequest, res) => {
+router.get('/queries/history', (req, res) => {
   const db = getDb();
   let search = String(req.query.search || '').trim();
   const encodedSearch = String(req.query.encodedSearch || '').trim();
@@ -414,8 +608,8 @@ router.get('/queries/history', (req: AuthRequest, res) => {
   const pageSize = Math.min(50, Math.max(5, Number(req.query.pageSize || 10)));
   const offset = (page - 1) * pageSize;
 
-  const whereParts = ['q.deleted_at IS NULL'];
-  const params: Array<string | number> = [];
+  const whereParts = ['u.branch_id = ?', 'q.deleted_at IS NULL'];
+  const params = [req.auth.branchId];
 
   if (search) {
     whereParts.push('(q.query_text LIKE ? OR q.target_attribute LIKE ? OR u.email LIKE ? OR u.full_name LIKE ?)');
@@ -442,16 +636,16 @@ router.get('/queries/history', (req: AuthRequest, res) => {
 
   const countRow = db
     .prepare(
-      `SELECT COUNT(*) as total
+      `SELECT COUNT(*) AS total
        FROM queries q
        INNER JOIN users u ON u.id = q.user_id
        WHERE ${whereSql}`
     )
-    .get(...params) as { total: number };
+    .get(...params);
 
   const rows = db
     .prepare(
-      `SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name,
+      `SELECT q.id, q.user_id, u.email AS user_email, u.full_name AS user_name,
               q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
               q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
               q.noisy_result_json, q.recommended_action, q.created_at
@@ -461,7 +655,7 @@ router.get('/queries/history', (req: AuthRequest, res) => {
        ORDER BY q.id DESC
        LIMIT ? OFFSET ?`
     )
-    .all(...params, pageSize, offset) as Array<Record<string, unknown>>;
+    .all(...params, pageSize, offset);
 
   res.json({
     total: countRow.total,
@@ -469,7 +663,7 @@ router.get('/queries/history', (req: AuthRequest, res) => {
     pageSize,
     totalPages: Math.max(1, Math.ceil(countRow.total / pageSize)),
     items: rows.map((r) => {
-      const isOwnQuery = Number(r.user_id) === req.auth!.id;
+      const isOwnQuery = Number(r.user_id) === req.auth.id;
       return {
         id: r.id,
         userId: r.user_id,
@@ -495,7 +689,7 @@ router.get('/queries/history', (req: AuthRequest, res) => {
   });
 });
 
-router.get('/queries/:id', (req: AuthRequest, res) => {
+router.get('/queries/:id', (req, res) => {
   const queryId = Number(req.params.id);
   if (!Number.isInteger(queryId) || queryId <= 0) {
     res.status(400).json({ error: 'Invalid query ID.' });
@@ -505,27 +699,27 @@ router.get('/queries/:id', (req: AuthRequest, res) => {
   const db = getDb();
   const row = db
     .prepare(
-      `SELECT q.id, q.user_id, u.email as user_email, u.full_name as user_name,
+      `SELECT q.id, q.user_id, u.email AS user_email, u.full_name AS user_name,
               q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
               q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
               q.noisy_result_json, q.recommended_action, q.created_at
        FROM queries q
        INNER JOIN users u ON u.id = q.user_id
-       WHERE q.id = ? AND q.deleted_at IS NULL`
+       WHERE q.id = ? AND u.branch_id = ? AND q.deleted_at IS NULL`
     )
-    .get(queryId) as Record<string, unknown> | undefined;
+    .get(queryId, req.auth.branchId);
 
   if (!row) {
-    res.status(404).json({ error: 'Query not found.' });
+    res.status(404).json({ error: 'Query not found in your branch.' });
     return;
   }
 
-  const isOwnQuery = Number(row.user_id) === req.auth!.id;
+  const isOwnQuery = Number(row.user_id) === req.auth.id;
 
   const similarities = db
     .prepare(
       `SELECT qs.compared_query_id,
-              CASE WHEN q.deleted_at IS NULL THEN q.query_text ELSE '[Deleted from history by administrator]' END as query_text,
+              CASE WHEN q.deleted_at IS NULL THEN q.query_text ELSE '[Deleted from history by administrator]' END AS query_text,
               q.status, qs.lexical_similarity, qs.structural_similarity,
               qs.subset_overlap_score, qs.composite_similarity, qs.differencing_attack_flag
        FROM query_similarity qs
@@ -561,7 +755,7 @@ router.get('/queries/:id', (req: AuthRequest, res) => {
   });
 });
 
-function handleDeleteSingleQuery(req: AuthRequest, res: import('express').Response) {
+function handleDeleteSingleQuery(req, res) {
   const queryId = Number(req.params.id);
   if (!Number.isInteger(queryId) || queryId <= 0) {
     res.status(400).json({ error: 'Invalid query ID.' });
@@ -570,11 +764,16 @@ function handleDeleteSingleQuery(req: AuthRequest, res: import('express').Respon
 
   const db = getDb();
   const row = db
-    .prepare(`SELECT id, user_id, status FROM queries WHERE id = ? AND deleted_at IS NULL`)
-    .get(queryId) as { id: number; user_id: number; status: string } | undefined;
+    .prepare(
+      `SELECT q.id, q.user_id, q.status
+       FROM queries q
+       INNER JOIN users u ON u.id = q.user_id
+       WHERE q.id = ? AND u.branch_id = ? AND q.deleted_at IS NULL`
+    )
+    .get(queryId, req.auth.branchId);
 
   if (!row) {
-    res.status(404).json({ error: 'Query history record not found.' });
+    res.status(404).json({ error: 'Query history record not found in your branch.' });
     return;
   }
 
@@ -584,12 +783,12 @@ function handleDeleteSingleQuery(req: AuthRequest, res: import('express').Respon
       `UPDATE queries
        SET deleted_at = datetime('now'), deleted_by = ?, noisy_result_json = NULL
        WHERE id = ? AND deleted_at IS NULL`
-    ).run(req.auth!.id, queryId);
+    ).run(req.auth.id, queryId);
 
     db.prepare(`DELETE FROM query_history WHERE query_id = ?`).run(queryId);
 
     appendAuditLog(db, {
-      userId: req.auth!.id,
+      userId: req.auth.id,
       queryId,
       action: 'ADMIN_QUERY_HISTORY_DELETED',
       details: {
@@ -611,7 +810,7 @@ function handleDeleteSingleQuery(req: AuthRequest, res: import('express').Respon
 router.delete('/queries/:id', handleDeleteSingleQuery);
 router.post('/queries/:id/delete', handleDeleteSingleQuery);
 
-router.post('/queries/delete-batch', (req: AuthRequest, res) => {
+router.post('/queries/delete-batch', (req, res) => {
   const { ids } = req.body ?? {};
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100) {
     res.status(400).json({ error: 'Provide between 1 and 100 query IDs to delete.' });
@@ -629,11 +828,16 @@ router.post('/queries/delete-batch', (req: AuthRequest, res) => {
   const db = getDb();
   const placeholders = normalizedIds.map(() => '?').join(', ');
   const existing = db
-    .prepare(`SELECT id FROM queries WHERE id IN (${placeholders}) AND deleted_at IS NULL`)
-    .all(...normalizedIds) as Array<{ id: number }>;
+    .prepare(
+      `SELECT q.id
+       FROM queries q
+       INNER JOIN users u ON u.id = q.user_id
+       WHERE q.id IN (${placeholders}) AND u.branch_id = ? AND q.deleted_at IS NULL`
+    )
+    .all(...normalizedIds, req.auth.branchId);
 
   if (existing.length === 0) {
-    res.status(404).json({ error: 'No matching active query history records found.' });
+    res.status(404).json({ error: 'No matching active query history records found in your branch.' });
     return;
   }
 
@@ -646,12 +850,12 @@ router.post('/queries/delete-batch', (req: AuthRequest, res) => {
       `UPDATE queries
        SET deleted_at = datetime('now'), deleted_by = ?, noisy_result_json = NULL
        WHERE id IN (${activePlaceholders})`
-    ).run(req.auth!.id, ...activeIds);
+    ).run(req.auth.id, ...activeIds);
 
     db.prepare(`DELETE FROM query_history WHERE query_id IN (${activePlaceholders})`).run(...activeIds);
 
     appendAuditLog(db, {
-      userId: req.auth!.id,
+      userId: req.auth.id,
       action: 'ADMIN_QUERY_HISTORY_BATCH_DELETED',
       details: {
         outcome: 'Deleted',
