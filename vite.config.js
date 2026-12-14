@@ -7,8 +7,7 @@ import { defineConfig } from 'vite';
 
 export default defineConfig(() => {
   return {
-    // Important for GitHub Pages
-    base: '/leaklock/',
+    base: process.env.VITE_BASE_PATH || '/',
 
     plugins: [
       react(),
