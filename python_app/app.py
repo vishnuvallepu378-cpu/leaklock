@@ -76,7 +76,9 @@ def auth_config():
             """
             SELECT b.id, b.name, b.code, b.server_admin_passcode_hash,
                    (SELECT COUNT(*) FROM users u INNER JOIN roles r ON r.id = u.role_id WHERE u.branch_id = b.id AND r.name = 'Admin')
-            FROM branches b ORDER BY b.id ASC
+            FROM branches b
+            WHERE b.deleted_at IS NULL
+            ORDER BY b.id ASC
             """
         ).fetchall()
         global_row = db.execute(

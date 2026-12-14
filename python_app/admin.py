@@ -7,8 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from audit_logger import append_audit_log, get_sanitized_audit_logs, verify_audit_hash_chain
-from auth import compute_branch_passcode_fingerprint, require_admin
-from crypto_utils import hash_password
+from auth import compute_branch_passcode_fingerprint, require_admin, verify_server_admin_passcode
+from crypto_utils import hash_password, verify_password
 from db import _db_lock, get_active_db_status, get_db, switch_active_database_file
 
 admin_router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -474,8 +474,9 @@ def list_branches(_current_user: dict = Depends(require_admin)):
             SELECT b.id, b.name, b.code, b.db_connection_name,
                    CASE WHEN b.server_admin_passcode_hash IS NOT NULL THEN 1 ELSE 0 END,
                    b.created_at, b.updated_at,
-                   (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id)
+                   (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.is_active)
             FROM branches b
+            WHERE b.deleted_at IS NULL
             ORDER BY b.id ASC
             """
         ).fetchall()
@@ -550,6 +551,111 @@ async def create_branch(request: Request, current_user: dict = Depends(require_a
         },
         status_code=201,
     )
+
+
+def _delete_branch_impl(branch_id: int, raw_passcode: str, current_user: dict) -> dict:
+    if branch_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid branch ID.")
+    passcode = (raw_passcode or "").strip()
+    if not passcode:
+        raise HTTPException(status_code=400, detail="Admin passcode verification is required to delete a branch.")
+
+    with _db_lock:
+        db = get_db()
+        branch = db.execute(
+            "SELECT id, name, code, server_admin_passcode_hash FROM branches WHERE id = ? AND deleted_at IS NULL",
+            [branch_id],
+        ).fetchone()
+        if not branch:
+            raise HTTPException(status_code=404, detail="Branch not found.")
+        if int(branch[0]) == 1 or branch[2] == "main":
+            raise HTTPException(status_code=400, detail="Main Branch cannot be deleted.")
+        if int(branch[0]) == current_user["branchId"]:
+            raise HTTPException(status_code=400, detail="You cannot delete the branch of your currently active session.")
+
+        is_main_admin = current_user["branchId"] == 1 or current_user["branchCode"] == "main"
+        admin_user = db.execute("SELECT password_hash FROM users WHERE id = ?", [current_user["id"]]).fetchone()
+        matches_own_login = bool(admin_user and admin_user[0] and verify_password(passcode, admin_user[0]))
+        matches_target_pass = bool(branch[3] and verify_password(passcode, branch[3]))
+
+        if not branch[3]:
+            configured, global_valid, _err = verify_server_admin_passcode(passcode, branch_id)
+        else:
+            configured, global_valid = True, matches_target_pass
+
+        authorized = (matches_own_login or (configured and global_valid)) if is_main_admin else matches_target_pass
+        if not authorized:
+            append_audit_log(
+                db,
+                current_user["id"],
+                None,
+                "ADMIN_BRANCH_DELETE_DENIED",
+                {"outcome": "Denied", "targetBranchId": int(branch[0]), "branchCode": branch[2]},
+            )
+            raise HTTPException(
+                status_code=401 if is_main_admin else 403,
+                detail=(
+                    "Invalid Admin passcode. Enter your Admin login passcode or the branch Server Admin Passcode."
+                    if is_main_admin
+                    else "Invalid branch Server Admin Passcode. Only a Main Branch Admin or an Admin with the target branch passcode can delete this branch."
+                ),
+            )
+
+        archived_code = f"{branch[2]}__deleted_{branch[0]}_{int(datetime.now(timezone.utc).timestamp())}"
+        db.execute(
+            """
+            UPDATE user_sessions
+            SET revoked_at = CURRENT_TIMESTAMP
+            WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE branch_id = ?)
+            """,
+            [branch_id],
+        )
+        deactivated = int(
+            db.execute("SELECT COUNT(*) FROM users WHERE branch_id = ? AND is_active", [branch_id]).fetchone()[0]
+        )
+        db.execute(
+            "UPDATE users SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE branch_id = ? AND is_active",
+            [branch_id],
+        )
+        db.execute(
+            """
+            UPDATE branches
+            SET deleted_at = CURRENT_TIMESTAMP,
+                deleted_by = ?,
+                code = ?,
+                server_admin_passcode_hash = NULL,
+                server_admin_passcode_fp = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND deleted_at IS NULL
+            """,
+            [current_user["id"], archived_code, branch_id],
+        )
+        append_audit_log(
+            db,
+            current_user["id"],
+            None,
+            "ADMIN_BRANCH_DELETED",
+            {
+                "outcome": "Deleted",
+                "deletedBranchId": int(branch[0]),
+                "branchName": branch[1],
+                "branchCode": branch[2],
+                "deactivatedUsers": deactivated,
+            },
+        )
+    return {"ok": True, "deletedBranchId": int(branch[0]), "message": f'Branch "{branch[1]}" ({branch[2]}) deleted.'}
+
+
+@admin_router.delete("/branches/{branch_id}")
+async def delete_branch(branch_id: int, request: Request, current_user: dict = Depends(require_admin)):
+    data = await _body(request)
+    return _delete_branch_impl(branch_id, data.get("adminPasscode") or data.get("passcode") or "", current_user)
+
+
+@admin_router.post("/branches/{branch_id}/delete")
+async def delete_branch_post(branch_id: int, request: Request, current_user: dict = Depends(require_admin)):
+    data = await _body(request)
+    return _delete_branch_impl(branch_id, data.get("adminPasscode") or data.get("passcode") or "", current_user)
 
 
 @admin_router.get("/database")

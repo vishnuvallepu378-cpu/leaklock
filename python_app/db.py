@@ -39,7 +39,7 @@ def get_active_db_status() -> dict:
         started = time.perf_counter()
         conn.execute("SELECT 1").fetchone()
         latency_ms = max(1, int((time.perf_counter() - started) * 1000))
-        branch_count = int(conn.execute("SELECT COUNT(*) FROM branches").fetchone()[0])
+        branch_count = int(conn.execute("SELECT COUNT(*) FROM branches WHERE deleted_at IS NULL").fetchone()[0])
         user_count = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
         query_count = int(conn.execute("SELECT COUNT(*) FROM queries WHERE deleted_at IS NULL").fetchone()[0])
         size_bytes = os.path.getsize(_active_db_path) if os.path.exists(_active_db_path) else 0
@@ -171,6 +171,8 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
             server_admin_passcode_hash VARCHAR,
             server_admin_passcode_fp VARCHAR UNIQUE,
             db_connection_name VARCHAR NOT NULL DEFAULT 'leaklock.duckdb',
+            deleted_at TIMESTAMP,
+            deleted_by INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -416,6 +418,10 @@ def init_schema(conn: duckdb.DuckDBPyConnection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN verification_token VARCHAR")
     if not _column_exists(conn, "queries", "deleted_by"):
         conn.execute("ALTER TABLE queries ADD COLUMN deleted_by INTEGER")
+    if not _column_exists(conn, "branches", "deleted_at"):
+        conn.execute("ALTER TABLE branches ADD COLUMN deleted_at TIMESTAMP")
+    if not _column_exists(conn, "branches", "deleted_by"):
+        conn.execute("ALTER TABLE branches ADD COLUMN deleted_by INTEGER")
 
     conn.execute(
         "INSERT INTO branches (id, name, code) VALUES (1, 'Main Branch', 'main') ON CONFLICT (code) DO NOTHING"

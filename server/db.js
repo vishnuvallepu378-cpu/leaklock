@@ -25,6 +25,8 @@ function initSchema(db) {
       server_admin_passcode_hash TEXT,
       server_admin_passcode_fp TEXT UNIQUE,
       db_connection_name TEXT NOT NULL DEFAULT 'leaklock.db',
+      deleted_at TEXT,
+      deleted_by INTEGER,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -239,6 +241,15 @@ function initSchema(db) {
     db.exec(`ALTER TABLE queries ADD COLUMN deleted_by INTEGER REFERENCES users(id) ON DELETE SET NULL`);
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_queries_deleted_at ON queries(deleted_at)`);
+
+  const branchCols = new Set(db.prepare(`PRAGMA table_info(branches)`).all().map((c) => c.name));
+  if (!branchCols.has('deleted_at')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN deleted_at TEXT`);
+  }
+  if (!branchCols.has('deleted_by')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN deleted_by INTEGER REFERENCES users(id) ON DELETE SET NULL`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_branches_deleted_at ON branches(deleted_at)`);
 }
 
 function seedReferenceData(db) {
@@ -321,7 +332,7 @@ export function getActiveDbStatus() {
   const started = performance.now();
   db.prepare('SELECT 1').get();
   const latencyMs = Math.max(1, Math.round(performance.now() - started));
-  const bCount = db.prepare(`SELECT COUNT(*) AS cnt FROM branches`).get().cnt;
+  const bCount = db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE deleted_at IS NULL`).get().cnt;
   const uCount = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get().cnt;
   const qCount = db.prepare(`SELECT COUNT(*) AS cnt FROM queries WHERE deleted_at IS NULL`).get().cnt;
   const sizeBytes = activeDbPath !== ':memory:' && fs.existsSync(activeDbPath) ? fs.statSync(activeDbPath).size : 0;

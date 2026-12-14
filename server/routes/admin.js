@@ -2,8 +2,8 @@ import { Router } from 'express';
 import { getActiveDbStatus, getDb, switchSqliteDbFile } from '../db.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { appendAuditLog, getSanitizedAuditLogs, verifyAuditHashChain } from '../services/auditLogger.js';
-import { hashPassword } from '../services/crypto.js';
-import { branchPasscodeFingerprint } from '../services/passcode.js';
+import { hashPassword, verifyPassword } from '../services/crypto.js';
+import { branchPasscodeFingerprint, verifyServerAdminPasscode } from '../services/passcode.js';
 
 const router = Router();
 router.use(requireAuth, requireAdmin);
@@ -418,8 +418,9 @@ router.get('/branches', (_req, res) => {
       `SELECT b.id, b.name, b.code, b.db_connection_name AS dbConnectionName,
               CASE WHEN b.server_admin_passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS hasUniquePasscode,
               b.created_at AS createdAt, b.updated_at AS updatedAt,
-              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id) AS userCount
+              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.is_active = 1) AS userCount
        FROM branches b
+       WHERE b.deleted_at IS NULL
        ORDER BY b.id ASC`
     )
     .all();
@@ -495,6 +496,125 @@ router.post('/branches', (req, res) => {
     },
   });
 });
+
+function handleDeleteBranch(req, res) {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+
+  const rawPasscode = String(req.body?.adminPasscode || req.body?.passcode || '').trim();
+  if (!rawPasscode) {
+    res.status(400).json({ error: 'Admin passcode verification is required to delete a branch.' });
+    return;
+  }
+
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code, server_admin_passcode_hash FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  if (branch.id === 1 || branch.code === 'main') {
+    res.status(400).json({ error: 'Main Branch cannot be deleted.' });
+    return;
+  }
+  if (branch.id === req.auth.branchId) {
+    res.status(400).json({ error: 'You cannot delete the branch of your currently active session.' });
+    return;
+  }
+
+  const isMainAdmin = req.auth.branchId === 1 || req.auth.branchCode === 'main';
+  const adminUser = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(req.auth.id);
+  const matchesOwnAdminLogin = Boolean(adminUser?.password_hash && verifyPassword(rawPasscode, adminUser.password_hash));
+  const matchesTargetBranchPasscode = Boolean(
+    branch.server_admin_passcode_hash && verifyPassword(rawPasscode, branch.server_admin_passcode_hash)
+  );
+  const globalCheck = !branch.server_admin_passcode_hash
+    ? verifyServerAdminPasscode(db, rawPasscode, branch.id)
+    : { configured: true, valid: matchesTargetBranchPasscode };
+
+  const authorized = isMainAdmin
+    ? matchesOwnAdminLogin || (globalCheck.configured && globalCheck.valid)
+    : matchesTargetBranchPasscode;
+
+  if (!authorized) {
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'ADMIN_BRANCH_DELETE_DENIED',
+      details: {
+        outcome: 'Denied',
+        targetBranchId: branch.id,
+        branchCode: branch.code,
+        ip: req.ip || 'unknown',
+      },
+    });
+    res.status(isMainAdmin ? 401 : 403).json({
+      error: isMainAdmin
+        ? 'Invalid Admin passcode. Enter your Admin login passcode or the branch Server Admin Passcode.'
+        : 'Invalid branch Server Admin Passcode. Only a Main Branch Admin or an Admin with the target branch passcode can delete this branch.',
+    });
+    return;
+  }
+
+  const archivedCode = `${branch.code}__deleted_${branch.id}_${Date.now()}`;
+  let deactivatedUsers = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `UPDATE user_sessions
+       SET revoked_at = datetime('now')
+       WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE branch_id = ?)`
+    ).run(branchId);
+
+    const userUpdate = db
+      .prepare(`UPDATE users SET is_active = 0, updated_at = datetime('now') WHERE branch_id = ? AND is_active = 1`)
+      .run(branchId);
+    deactivatedUsers = Number(userUpdate.changes || 0);
+
+    db.prepare(
+      `UPDATE branches
+       SET deleted_at = datetime('now'),
+           deleted_by = ?,
+           code = ?,
+           server_admin_passcode_hash = NULL,
+           server_admin_passcode_fp = NULL,
+           updated_at = datetime('now')
+       WHERE id = ? AND deleted_at IS NULL`
+    ).run(req.auth.id, archivedCode, branchId);
+
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'ADMIN_BRANCH_DELETED',
+      details: {
+        outcome: 'Deleted',
+        deletedBranchId: branch.id,
+        branchName: branch.name,
+        branchCode: branch.code,
+        deactivatedUsers,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({
+    ok: true,
+    deletedBranchId: branch.id,
+    message: `Branch "${branch.name}" (${branch.code}) deleted.`,
+  });
+}
+
+router.delete('/branches/:id', handleDeleteBranch);
+router.post('/branches/:id/delete', handleDeleteBranch);
 
 router.get('/database', (_req, res) => {
   res.json({ status: getActiveDbStatus() });

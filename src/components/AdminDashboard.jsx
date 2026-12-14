@@ -48,6 +48,9 @@ export function AdminDashboard({
   const [passcodeModalUser, setPasscodeModalUser] = useState(null);
   const [targetUserPasscode, setTargetUserPasscode] = useState('');
   const [showTargetPasscode, setShowTargetPasscode] = useState(false);
+  const [deleteBranchModal, setDeleteBranchModal] = useState(null);
+  const [deleteBranchPasscode, setDeleteBranchPasscode] = useState('');
+  const [showDeleteBranchPasscode, setShowDeleteBranchPasscode] = useState(false);
   const [savingAction, setSavingAction] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -274,6 +277,28 @@ export function AdminDashboard({
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create branch.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleDeleteBranch(e) {
+    if (e) e.preventDefault();
+    if (!deleteBranchModal) return;
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/branches/${deleteBranchModal.id}/delete`, {
+        method: 'POST',
+        body: encodeJsonBody({ adminPasscode: deleteBranchPasscode }),
+      });
+      setNotice(res.message || `Branch "${deleteBranchModal.name}" deleted.`);
+      setDeleteBranchModal(null);
+      setDeleteBranchPasscode('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete branch.');
     } finally {
       setSavingAction(false);
     }
@@ -896,22 +921,49 @@ export function AdminDashboard({
                     <th className="px-4 py-2.5">Users</th>
                     <th className="px-4 py-2.5">DB File</th>
                     <th className="px-4 py-2.5">Unique Passcode</th>
+                    <th className="px-4 py-2.5 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {branches.map((b) => (
-                    <tr key={b.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-2.5 font-medium text-slate-900">{b.name}</td>
-                      <td className="px-4 py-2.5 font-mono text-slate-600">{b.code}</td>
-                      <td className="px-4 py-2.5 font-mono text-slate-700">{b.userCount}</td>
-                      <td className="px-4 py-2.5 font-mono text-slate-600">{b.dbConnectionName}</td>
-                      <td className="px-4 py-2.5">
-                        <span className={b.hasUniquePasscode ? 'text-emerald-700 font-medium' : 'text-amber-700'}>
-                          {b.hasUniquePasscode ? 'Unique Passcode Active' : 'Server Default'}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {branches.map((b) => {
+                    const isMain = b.id === 1 || b.code === 'main';
+                    const isCurrent = b.id === currentUser.branchId;
+                    return (
+                      <tr key={b.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5 font-medium text-slate-900">{b.name}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-600">{b.code}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-700">{b.userCount}</td>
+                        <td className="px-4 py-2.5 font-mono text-slate-600">{b.dbConnectionName}</td>
+                        <td className="px-4 py-2.5">
+                          <span className={b.hasUniquePasscode ? 'text-emerald-700 font-medium' : 'text-amber-700'}>
+                            {b.hasUniquePasscode ? 'Unique Passcode Active' : 'Server Default'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          {isMain ? (
+                            <span className="text-[11px] text-slate-400">Default</span>
+                          ) : isCurrent ? (
+                            <span className="text-[11px] text-slate-400">Active Branch</span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={savingAction}
+                              onClick={() => {
+                                 setError(null);
+                                 setDeleteBranchPasscode('');
+                                 setShowDeleteBranchPasscode(false);
+                                 setDeleteBranchModal(b);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -982,6 +1034,95 @@ export function AdminDashboard({
                   className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
                 >
                   {savingAction ? 'Updating...' : 'Save Passcode'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {deleteBranchModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Admin Authorization — Delete Branch
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {deleteBranchModal.name} ({deleteBranchModal.code})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteBranchModal(null);
+                  setDeleteBranchPasscode('');
+                  setError(null);
+                }}
+                className="rounded-md p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-slate-600">
+              Only an authorized Administrator can delete a branch. This hides the branch from login and sign-up lists,
+              clears its Server Admin Passcode, and deactivates {deleteBranchModal.userCount ?? 0} active user
+              account(s) while preserving the SHA-256 audit ledger.
+            </p>
+
+            {error && (
+              <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleDeleteBranch} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {currentUser.branchId === 1 || currentUser.branchCode === 'main'
+                    ? 'Admin Login Passcode or Branch Server Admin Passcode'
+                    : 'Target Branch Server Admin Passcode'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showDeleteBranchPasscode ? 'text' : 'password'}
+                    required
+                    autoComplete="off"
+                    value={deleteBranchPasscode}
+                    onChange={(e) => setDeleteBranchPasscode(e.target.value)}
+                    placeholder="Enter Admin passcode to authorize deletion"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowDeleteBranchPasscode((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  >
+                    {showDeleteBranchPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteBranchModal(null);
+                    setDeleteBranchPasscode('');
+                  }}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingAction}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {savingAction ? 'Deleting...' : 'Confirm Delete Branch'}
                 </button>
               </div>
             </form>

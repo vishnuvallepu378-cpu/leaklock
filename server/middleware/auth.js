@@ -20,7 +20,7 @@ export function requireAuth(req, res, next) {
     .prepare(
       `SELECT s.id AS session_id, s.expires_at, s.revoked_at,
               u.id AS user_id, u.username, u.email, u.full_name, u.is_active,
-              u.branch_id, b.name AS branch_name, b.code AS branch_code,
+              u.branch_id, b.name AS branch_name, b.code AS branch_code, b.deleted_at AS branch_deleted_at,
               r.name AS role_name
        FROM user_sessions s
        INNER JOIN users u ON u.id = s.user_id
@@ -36,6 +36,10 @@ export function requireAuth(req, res, next) {
   }
   if (row.revoked_at) {
     res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
+    return;
+  }
+  if (row.branch_deleted_at) {
+    res.status(403).json({ error: 'This branch has been deleted by an administrator.' });
     return;
   }
 

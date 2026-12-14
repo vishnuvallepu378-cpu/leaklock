@@ -89,6 +89,7 @@ router.get('/config', (_req, res) => {
               (SELECT COUNT(*) FROM users u INNER JOIN roles r ON r.id = u.role_id
                WHERE u.branch_id = b.id AND r.name = 'Admin') AS admin_count
        FROM branches b
+       WHERE b.deleted_at IS NULL
        ORDER BY b.id ASC`
     )
     .all();
@@ -158,7 +159,7 @@ router.post('/register', (req, res) => {
   const username = rawUsername || email.split('@')[0].replace(/[^a-z0-9_.-]+/g, '_').slice(0, 24) || 'analyst';
   const db = getDb();
 
-  const branch = db.prepare(`SELECT id, code FROM branches WHERE id = ?`).get(branchId);
+  const branch = db.prepare(`SELECT id, code FROM branches WHERE id = ? AND deleted_at IS NULL`).get(branchId);
   if (!branch) {
     res.status(400).json({ error: 'Selected branch was not found.' });
     return;
@@ -280,7 +281,9 @@ router.post('/login', (req, res) => {
     return;
   }
   if (typeof branchCode === 'string' && branchCode.trim()) {
-    const br = db.prepare(`SELECT id FROM branches WHERE code = ?`).get(branchCode.trim().toLowerCase());
+    const br = db
+      .prepare(`SELECT id FROM branches WHERE code = ? AND deleted_at IS NULL`)
+      .get(branchCode.trim().toLowerCase());
     if (!br || br.id !== user.branch_id) {
       res.status(401).json({ error: 'Credentials do not match the selected branch.' });
       return;
@@ -366,7 +369,7 @@ function handleAdminSignup(req, res) {
     branchId = Number(insertedBranch.lastInsertRowid);
   } else {
     branchId = Number(body.branchId || 1);
-    const branch = db.prepare(`SELECT id FROM branches WHERE id = ?`).get(branchId);
+    const branch = db.prepare(`SELECT id FROM branches WHERE id = ? AND deleted_at IS NULL`).get(branchId);
     if (!branch) {
       res.status(400).json({ error: 'Selected branch was not found.' });
       return;

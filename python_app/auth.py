@@ -106,7 +106,8 @@ def get_current_user(
             """
             SELECT s.id, s.expires_at,
                    u.id, u.username, u.full_name, u.email, r.name, u.is_active,
-                   u.branch_id, b.name, b.code, COALESCE(u.avatar_url, ''), COALESCE(u.email_verified, TRUE)
+                   u.branch_id, b.name, b.code, COALESCE(u.avatar_url, ''), COALESCE(u.email_verified, TRUE),
+                   b.deleted_at
             FROM user_sessions s
             INNER JOIN users u ON u.id = s.user_id
             INNER JOIN roles r ON r.id = u.role_id
@@ -127,6 +128,8 @@ def get_current_user(
     except ValueError:
         raise HTTPException(status_code=401, detail="Session expired.")
 
+    if row[13] is not None:
+        raise HTTPException(status_code=403, detail="This branch has been deleted by an administrator.")
     if not row[7]:
         raise HTTPException(status_code=403, detail="Account deactivated by administrator.")
 
@@ -211,7 +214,7 @@ def register_user(
     pw_hash = hash_password(password)
     with _db_lock:
         db = get_db()
-        brow = db.execute("SELECT id, name, code FROM branches WHERE id = ?", [branch_id]).fetchone()
+        brow = db.execute("SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL", [branch_id]).fetchone()
         if not brow:
             return {"error": "Selected branch was not found."}, 400
         if db.execute("SELECT id FROM users WHERE LOWER(email) = ?", [clean_email]).fetchone():
@@ -298,7 +301,7 @@ def admin_signup(data: dict, ip_address: str = "unknown", user_agent: str = "") 
             ).fetchone()
         else:
             bid = int(data.get("branchId") or 1)
-            brow = db.execute("SELECT id, name, code FROM branches WHERE id = ?", [bid]).fetchone()
+            brow = db.execute("SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL", [bid]).fetchone()
             if not brow:
                 return {"error": "Selected branch not found."}, 400
             configured, valid, err = verify_server_admin_passcode(data.get("passcode", ""), bid)
