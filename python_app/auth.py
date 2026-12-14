@@ -92,13 +92,9 @@ def _extract_token(authorization: str | None, cookie_token: str | None) -> str |
     return None
 
 
-def get_current_user(
-    authorization: str | None = Header(default=None),
-    leaklock_session: str | None = Cookie(default=None),
-) -> dict:
-    raw_token = _extract_token(authorization, leaklock_session)
+def authenticate_session_token(raw_token: str | None) -> tuple[dict | None, int, str | None]:
     if not raw_token:
-        raise HTTPException(status_code=401, detail="Authentication required.")
+        return None, 401, "Authentication required."
 
     token_hash = sha256_hex(raw_token)
     with _db_lock:
@@ -118,20 +114,20 @@ def get_current_user(
         ).fetchone()
 
     if not row:
-        raise HTTPException(status_code=401, detail="Session invalid or expired.")
+        return None, 401, "Session invalid or expired."
     try:
         expires_dt = datetime.fromisoformat(row[1])
         if expires_dt.tzinfo is None:
             expires_dt = expires_dt.replace(tzinfo=timezone.utc)
         if expires_dt <= datetime.now(timezone.utc):
-            raise HTTPException(status_code=401, detail="Session expired.")
+            return None, 401, "Session expired."
     except ValueError:
-        raise HTTPException(status_code=401, detail="Session expired.")
+        return None, 401, "Session expired."
 
     if row[13] is not None:
-        raise HTTPException(status_code=403, detail="This branch has been deleted by an administrator.")
+        return None, 403, "This branch has been deleted by an administrator."
     if not row[7]:
-        raise HTTPException(status_code=403, detail="Account deactivated by administrator.")
+        return None, 403, "Account deactivated by administrator."
 
     return {
         "sessionId": int(row[0]),
@@ -146,7 +142,18 @@ def get_current_user(
         "branchCode": row[10],
         "avatarUrl": row[11],
         "emailVerified": bool(row[12]),
-    }
+    }, 200, None
+
+
+def get_current_user(
+    authorization: str | None = Header(default=None),
+    leaklock_session: str | None = Cookie(default=None),
+) -> dict:
+    raw_token = _extract_token(authorization, leaklock_session)
+    user, status, detail = authenticate_session_token(raw_token)
+    if not user:
+        raise HTTPException(status_code=status, detail=detail or "Authentication required.")
+    return user
 
 
 def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
