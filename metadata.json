@@ -1,6 +1,6 @@
 {
   "name": "Leak Lock",
-  "description": "A Privacy-Preserving Framework for Cumulative Information Leakage Detection and Control in Repeated Query Systems",
+  "description": "Leak Lock: A Privacy-Preserving Framework for Cumulative Information Leakage Detection and Control in Repeated Query Systems, aligned with UN SDG 16 (Target 16.10) and SDG 9.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

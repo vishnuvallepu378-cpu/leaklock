@@ -407,6 +407,20 @@ def dashboard_summary(current_user: dict = Depends(get_current_user)):
             [uid],
         ).fetchall()
 
+        eval_stats = db.execute(
+            """
+            SELECT COALESCE(SUM(CASE WHEN status = 'Allowed' AND noisy_result_json IS NOT NULL THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN risk_score >= 60 OR status = 'Blocked' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0)
+            FROM queries WHERE user_id = ? AND deleted_at IS NULL
+            """,
+            [uid],
+        ).fetchone()
+        lat_stats = db.execute(
+            "SELECT COUNT(*), COALESCE(ROUND(AVG(execution_ms), 1), 0) FROM query_history WHERE user_id = ?",
+            [uid],
+        ).fetchone()
+
     total_eps = float(budget[0]) if budget else 5.0
     used_eps = float(budget[1]) if budget else 0.0
     remaining_eps = round(max(0.0, total_eps - used_eps), 4)
@@ -423,6 +437,15 @@ def dashboard_summary(current_user: dict = Depends(get_current_user)):
             "remainingEpsilon": remaining_eps,
             "consumptionPct": consumption_pct,
             "unreadAlertCount": int(unread),
+        },
+        "evaluation": {
+            "evaluatedQueries": int(stats[0]),
+            "preventedDisclosures": int(stats[2]),
+            "dpProtectedReleases": int(eval_stats[0]),
+            "highRiskProbes": int(eval_stats[1]),
+            "highRiskBlocked": int(eval_stats[2]),
+            "avgMonitoringMs": float(lat_stats[1]),
+            "monitoredEvents": int(lat_stats[0]),
         },
         "charts": {
             "dailyActivity": [

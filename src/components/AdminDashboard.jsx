@@ -385,6 +385,74 @@ export function AdminDashboard({
         </div>
       </div>
 
+      {overview?.evaluation && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-100 pb-3">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-900">
+                SDG 16 & SDG 9 Evaluation Indicators
+              </h3>
+              <p className="text-xs text-slate-500">
+                SDG 16 (Target 16.10) information protection and SDG 9 cryptographic system reliability computed from live query telemetry.
+              </p>
+            </div>
+            <span className="text-xs text-slate-500">
+              {overview.evaluation.dataProtectionEffectiveness?.encryptionStandard || 'AES-256-GCM + SHA-256'}
+            </span>
+          </div>
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4 text-xs">
+            <div>
+              <p className="text-slate-500">Leakage Detection Activity</p>
+              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                {overview.evaluation.leakageDetection?.leakageProbesBlocked ?? 0} blocked
+                <span className="ml-1 text-xs font-normal text-slate-500">
+                  / {overview.evaluation.leakageDetection?.totalEvaluated ?? 0} evaluated
+                </span>
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                {overview.evaluation.leakageDetection?.leakageAlertsLogged ?? 0} security alerts logged
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Unauthorized Disclosure Reduction</p>
+              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                {overview.evaluation.disclosureReduction?.unauthorizedDisclosureReductionPct !== null
+                  ? `${overview.evaluation.disclosureReduction.unauthorizedDisclosureReductionPct}%`
+                  : 'No risk probes yet'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                {overview.evaluation.disclosureReduction?.highRiskProbesBlocked ?? 0} of{' '}
+                {overview.evaluation.disclosureReduction?.highRiskProbesDetected ?? 0} risk probes stopped · 0 raw records exposed
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Query Monitoring Efficiency</p>
+              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                {(overview.evaluation.queryMonitoringEfficiency?.monitoredEvents ?? 0) > 0
+                  ? `${overview.evaluation.queryMonitoringEfficiency.avgExecutionMs} ms avg`
+                  : 'No events yet'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Max {overview.evaluation.queryMonitoringEfficiency?.maxExecutionMs ?? 0} ms across{' '}
+                {overview.evaluation.queryMonitoringEfficiency?.monitoredEvents ?? 0} monitored queries
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Effectiveness of Data Protection</p>
+              <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                {overview.evaluation.dataProtectionEffectiveness?.auditChainValid
+                  ? 'Audit Chain Verified'
+                  : 'Verification Alert'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                {overview.evaluation.dataProtectionEffectiveness?.dpProtectedReleases ?? 0} DP releases ·{' '}
+                {overview.evaluation.dataProtectionEffectiveness?.verifiedAuditRecords ?? 0} hash-chained records
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
           <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />

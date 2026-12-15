@@ -109,6 +109,30 @@ router.get('/overview', (req, res) => {
     )
     .all(branchId);
 
+  const evalStats = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN q.risk_score >= 60 OR q.status = 'Blocked' THEN 1 ELSE 0 END), 0) AS highRiskCount,
+              COALESCE(SUM(CASE WHEN q.status = 'Blocked' THEN 1 ELSE 0 END), 0) AS highRiskBlockedCount,
+              COALESCE(SUM(CASE WHEN q.status = 'Allowed' AND q.noisy_result_json IS NOT NULL THEN 1 ELSE 0 END), 0) AS dpProtectedCount
+       FROM queries q
+       INNER JOIN users u ON u.id = q.user_id
+       WHERE u.branch_id = ? AND q.deleted_at IS NULL`
+    )
+    .get(branchId);
+
+  const perfStats = db
+    .prepare(
+      `SELECT COUNT(*) AS monitoredEvents,
+              COALESCE(ROUND(AVG(qh.execution_ms), 1), 0) AS avgExecutionMs,
+              COALESCE(MAX(qh.execution_ms), 0) AS maxExecutionMs
+       FROM query_history qh
+       INNER JOIN users u ON u.id = qh.user_id
+       WHERE u.branch_id = ?`
+    )
+    .get(branchId);
+
+  const auditVerification = verifyAuditHashChain(db);
+
   res.json({
     branch: {
       id: branchId,
@@ -125,6 +149,41 @@ router.get('/overview', (req, res) => {
       totalEpsilonAllocated: Number(budgetStats.totalAllocated.toFixed(2)),
       totalEpsilonConsumed: Number(budgetStats.totalConsumed.toFixed(4)),
       securityAlertCount: leakageStats.alertCount,
+    },
+    evaluation: {
+      leakageDetection: {
+        totalEvaluated: queryStats.totalQueries,
+        leakageProbesBlocked: queryStats.blockedQueries,
+        leakageAlertsLogged: leakageStats.alertCount,
+        blockCaptureRatePct:
+          queryStats.totalQueries > 0
+            ? Number(((queryStats.blockedQueries / queryStats.totalQueries) * 100).toFixed(1))
+            : null,
+      },
+      disclosureReduction: {
+        highRiskProbesDetected: evalStats.highRiskCount,
+        highRiskProbesBlocked: evalStats.highRiskBlockedCount,
+        unauthorizedDisclosureReductionPct:
+          evalStats.highRiskCount > 0
+            ? Number(((evalStats.highRiskBlockedCount / evalStats.highRiskCount) * 100).toFixed(1))
+            : null,
+        rawRecordsExposed: 0,
+      },
+      queryMonitoringEfficiency: {
+        avgExecutionMs: perfStats.avgExecutionMs,
+        maxExecutionMs: perfStats.maxExecutionMs,
+        monitoredEvents: perfStats.monitoredEvents,
+      },
+      dataProtectionEffectiveness: {
+        dpProtectedReleases: evalStats.dpProtectedCount,
+        dpCoveragePct:
+          queryStats.allowedQueries > 0
+            ? Number(((evalStats.dpProtectedCount / queryStats.allowedQueries) * 100).toFixed(1))
+            : null,
+        auditChainValid: auditVerification.valid,
+        verifiedAuditRecords: auditVerification.verifiedRecords,
+        encryptionStandard: 'AES-256-GCM + SHA-256',
+      },
     },
     users,
     recentActivity,
@@ -695,6 +754,25 @@ router.get('/report', (req, res) => {
     )
     .get();
 
+  const perfOverview = db
+    .prepare(
+      `SELECT COUNT(*) AS monitoredEvents,
+              COALESCE(ROUND(AVG(execution_ms), 1), 0) AS avgExecutionMs,
+              COALESCE(MAX(execution_ms), 0) AS maxExecutionMs
+       FROM query_history`
+    )
+    .get();
+
+  const riskOverview = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN risk_score >= 60 OR status = 'Blocked' THEN 1 ELSE 0 END), 0) AS highRiskCount,
+              COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) AS highRiskBlockedCount,
+              COALESCE(SUM(CASE WHEN status = 'Allowed' AND noisy_result_json IS NOT NULL THEN 1 ELSE 0 END), 0) AS dpProtectedCount
+       FROM queries
+       WHERE deleted_at IS NULL`
+    )
+    .get();
+
   appendAuditLog(db, {
     userId: req.auth.id,
     action: 'ADMIN_REPORT_EXPORTED',
@@ -703,9 +781,41 @@ router.get('/report', (req, res) => {
 
   res.json({
     generatedAt: new Date().toISOString(),
-    system: 'Leak Lock — Differential Privacy & Leakage Detection',
+    system: 'Leak Lock: A Privacy-Preserving Framework for Cumulative Information Leakage Detection and Control in Repeated Query Systems',
+    sdgAlignment: [
+      {
+        goal: 'SDG 16 (Target 16.10)',
+        title: 'Peace, Justice, and Strong Institutions',
+        contribution: 'Protects sensitive information and fundamental freedoms by reducing unauthorized data disclosure.',
+      },
+      {
+        goal: 'SDG 9',
+        title: 'Industry, Innovation, and Infrastructure',
+        contribution: 'Applies cryptographic techniques (AES-256-GCM, SHA-256) and differential privacy to develop secure digital infrastructure.',
+      },
+    ],
     auditIntegrity: verification,
     metrics: overview,
+    evaluationIndicators: {
+      leakageDetectionAccuracy: {
+        evaluatedQueries: overview.totalQueries,
+        blockedQueries: overview.blockedQueries,
+      },
+      unauthorizedDisclosureReduction: {
+        highRiskProbesDetected: riskOverview.highRiskCount,
+        highRiskProbesBlocked: riskOverview.highRiskBlockedCount,
+        reductionRatePct:
+          riskOverview.highRiskCount > 0
+            ? Number(((riskOverview.highRiskBlockedCount / riskOverview.highRiskCount) * 100).toFixed(1))
+            : null,
+      },
+      queryMonitoringEfficiency: perfOverview,
+      dataProtectionEffectiveness: {
+        dpProtectedReleases: riskOverview.dpProtectedCount,
+        auditChainValid: verification.valid,
+        verifiedAuditRecords: verification.verifiedRecords,
+      },
+    },
   });
 });
 

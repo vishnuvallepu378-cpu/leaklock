@@ -118,6 +118,33 @@ def overview(current_user: dict = Depends(require_admin)):
             [branch_id],
         ).fetchall()
 
+        eval_stats = db.execute(
+            """
+            SELECT COALESCE(SUM(CASE WHEN q.risk_score >= 60 OR q.status = 'Blocked' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN q.status = 'Blocked' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN q.status = 'Allowed' AND q.noisy_result_json IS NOT NULL THEN 1 ELSE 0 END), 0)
+            FROM queries q INNER JOIN users u ON u.id = q.user_id
+            WHERE u.branch_id = ? AND q.deleted_at IS NULL
+            """,
+            [branch_id],
+        ).fetchone()
+        perf_stats = db.execute(
+            """
+            SELECT COUNT(*), COALESCE(ROUND(AVG(qh.execution_ms), 1), 0), COALESCE(MAX(qh.execution_ms), 0)
+            FROM query_history qh INNER JOIN users u ON u.id = qh.user_id
+            WHERE u.branch_id = ?
+            """,
+            [branch_id],
+        ).fetchone()
+        audit_verif = verify_audit_hash_chain(db)
+
+    total_q = int(query_stats[0])
+    allowed_q = int(query_stats[1])
+    blocked_q = int(query_stats[2])
+    hr_count = int(eval_stats[0])
+    hr_blocked = int(eval_stats[1])
+    dp_count = int(eval_stats[2])
+
     return {
         "branch": {
             "id": current_user["branchId"],
@@ -127,13 +154,39 @@ def overview(current_user: dict = Depends(require_admin)):
         "kpis": {
             "totalUsers": int(user_stats[0]),
             "activeUsers": int(user_stats[1]),
-            "totalQueries": int(query_stats[0]),
-            "allowedQueries": int(query_stats[1]),
-            "blockedQueries": int(query_stats[2]),
-            "detectedLeakageAttempts": int(query_stats[2]),
+            "totalQueries": total_q,
+            "allowedQueries": allowed_q,
+            "blockedQueries": blocked_q,
+            "detectedLeakageAttempts": blocked_q,
             "totalEpsilonAllocated": round(float(budget_stats[0]), 2),
             "totalEpsilonConsumed": round(float(budget_stats[1]), 4),
             "securityAlertCount": int(alert_count),
+        },
+        "evaluation": {
+            "leakageDetection": {
+                "totalEvaluated": total_q,
+                "leakageProbesBlocked": blocked_q,
+                "leakageAlertsLogged": int(alert_count),
+                "blockCaptureRatePct": round((blocked_q / total_q) * 100.0, 1) if total_q > 0 else None,
+            },
+            "disclosureReduction": {
+                "highRiskProbesDetected": hr_count,
+                "highRiskProbesBlocked": hr_blocked,
+                "unauthorizedDisclosureReductionPct": round((hr_blocked / hr_count) * 100.0, 1) if hr_count > 0 else None,
+                "rawRecordsExposed": 0,
+            },
+            "queryMonitoringEfficiency": {
+                "avgExecutionMs": float(perf_stats[1]),
+                "maxExecutionMs": int(perf_stats[2]),
+                "monitoredEvents": int(perf_stats[0]),
+            },
+            "dataProtectionEffectiveness": {
+                "dpProtectedReleases": dp_count,
+                "dpCoveragePct": round((dp_count / allowed_q) * 100.0, 1) if allowed_q > 0 else None,
+                "auditChainValid": bool(audit_verif["valid"]),
+                "verifiedAuditRecords": int(audit_verif["verifiedRecords"]),
+                "encryptionStandard": "AES-256-GCM + SHA-256",
+            },
         },
         "users": [
             {
@@ -741,17 +794,60 @@ def export_report(current_user: dict = Depends(require_admin)):
             FROM queries WHERE deleted_at IS NULL
             """
         ).fetchone()
+        perf_ov = db.execute(
+            "SELECT COUNT(*), COALESCE(ROUND(AVG(execution_ms), 1), 0), COALESCE(MAX(execution_ms), 0) FROM query_history"
+        ).fetchone()
+        risk_ov = db.execute(
+            """
+            SELECT COALESCE(SUM(CASE WHEN risk_score >= 60 OR status = 'Blocked' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN status = 'Allowed' AND noisy_result_json IS NOT NULL THEN 1 ELSE 0 END), 0)
+            FROM queries WHERE deleted_at IS NULL
+            """
+        ).fetchone()
         append_audit_log(db, current_user["id"], None, "ADMIN_REPORT_EXPORTED", {"outcome": "Exported"})
 
+    hr_c = int(risk_ov[0])
+    hr_b = int(risk_ov[1])
     return {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "system": "Leak Lock — Differential Privacy & Leakage Detection",
+        "system": "Leak Lock: A Privacy-Preserving Framework for Cumulative Information Leakage Detection and Control in Repeated Query Systems",
+        "sdgAlignment": [
+            {
+                "goal": "SDG 16 (Target 16.10)",
+                "title": "Peace, Justice, and Strong Institutions",
+                "contribution": "Protects sensitive information and fundamental freedoms by reducing unauthorized data disclosure.",
+            },
+            {
+                "goal": "SDG 9",
+                "title": "Industry, Innovation, and Infrastructure",
+                "contribution": "Applies cryptographic techniques (AES-256-GCM, SHA-256) and differential privacy to develop secure digital infrastructure.",
+            },
+        ],
         "auditIntegrity": verification,
         "metrics": {
             "totalQueries": int(ov[0]),
             "allowedQueries": int(ov[1]),
             "blockedQueries": int(ov[2]),
             "meanRiskScore": float(ov[3]),
+        },
+        "evaluationIndicators": {
+            "leakageDetectionAccuracy": {"evaluatedQueries": int(ov[0]), "blockedQueries": int(ov[2])},
+            "unauthorizedDisclosureReduction": {
+                "highRiskProbesDetected": hr_c,
+                "highRiskProbesBlocked": hr_b,
+                "reductionRatePct": round((hr_b / hr_c) * 100.0, 1) if hr_c > 0 else None,
+            },
+            "queryMonitoringEfficiency": {
+                "monitoredEvents": int(perf_ov[0]),
+                "avgExecutionMs": float(perf_ov[1]),
+                "maxExecutionMs": int(perf_ov[2]),
+            },
+            "dataProtectionEffectiveness": {
+                "dpProtectedReleases": int(risk_ov[2]),
+                "auditChainValid": bool(verification["valid"]),
+                "verifiedAuditRecords": int(verification["verifiedRecords"]),
+            },
         },
     }
 

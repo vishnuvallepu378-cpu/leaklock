@@ -251,37 +251,39 @@ export function AuthViews({ onAuthenticated }) {
             </div>
           </div>
 
-          <div className="mt-12 max-w-md space-y-5">
-            <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-snug">
-              Privacy-preserving analytical governance with cumulative leakage defense.
+          <div className="mt-10 max-w-md space-y-5">
+            <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-snug text-balance">
+              Cumulative information leakage detection and cryptographic privacy control.
             </h2>
             <p className="text-sm leading-relaxed text-slate-300">
-              Every aggregate query passes SQL structural firewalling, multi-factor similarity scoring,
-              k-anonymity cohort verification, and calibrated Laplace differential privacy noise before
-              any result leaves the vault.
+              A Privacy-Preserving Framework for Cumulative Information Leakage Detection and Control
+              in Repeated Query Systems. Every aggregate request passes SQL firewalling, cohort
+              k-anonymity verification, similarity scoring, and calibrated Laplace differential privacy.
             </p>
 
             <div className="grid gap-3 pt-4 border-t border-slate-800/80 text-xs text-slate-300">
               <div className="flex items-start gap-2.5">
                 <ShieldCheck className="h-4 w-4 text-blue-400 shrink-0 mt-0.5" />
                 <span>
-                  Detects complementary partition differencing, overlapping cohorts, and repeat
-                  noise-averaging probes.
+                  <strong className="font-medium text-white">SDG 16 (Target 16.10):</strong>{' '}
+                  Protects confidential information and fundamental freedoms by detecting repeated
+                  queries and reducing unauthorized data disclosure.
                 </span>
               </div>
               <div className="flex items-start gap-2.5">
                 <KeyRound className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>
-                  Atomic epsilon privacy budgets paired with an AES-256-GCM and SHA-256 hash-chained
-                  audit ledger.
+                  <strong className="font-medium text-white">SDG 9 Infrastructure:</strong>{' '}
+                  Strengthens reliable digital systems using AES-256-GCM encrypted envelopes,
+                  SHA-256 hash-chained audit logs, and atomic epsilon budgets.
                 </span>
               </div>
             </div>
           </div>
         </div>
 
-        <p className="mt-8 text-xs text-slate-500">
-          Leak Lock Privacy Engine · Differential Privacy & Leakage Control
+        <p className="mt-8 text-xs text-slate-400">
+          UN SDG 16 (Target 16.10) · UN SDG 9 · Cryptographic & Differential Privacy Governance
         </p>
       </div>
 

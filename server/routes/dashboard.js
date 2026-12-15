@@ -81,6 +81,25 @@ dashboardRouter.get('/summary', (req, res) => {
     )
     .all(userId);
 
+  const evalStats = db
+    .prepare(
+      `SELECT COALESCE(SUM(CASE WHEN status = 'Allowed' AND noisy_result_json IS NOT NULL THEN 1 ELSE 0 END), 0) AS dpProtectedReleases,
+              COALESCE(SUM(CASE WHEN risk_score >= 60 OR status = 'Blocked' THEN 1 ELSE 0 END), 0) AS highRiskProbes,
+              COALESCE(SUM(CASE WHEN status = 'Blocked' AND (risk_score >= 60 OR status = 'Blocked') THEN 1 ELSE 0 END), 0) AS highRiskBlocked
+       FROM queries
+       WHERE user_id = ? AND deleted_at IS NULL`
+    )
+    .get(userId);
+
+  const latencyStats = db
+    .prepare(
+      `SELECT COUNT(*) AS monitoredEvents,
+              COALESCE(ROUND(AVG(execution_ms), 1), 0) AS avgExecutionMs
+       FROM query_history
+       WHERE user_id = ?`
+    )
+    .get(userId);
+
   res.json({
     kpis: {
       totalQueries: stats.totalQueries,
@@ -93,6 +112,15 @@ dashboardRouter.get('/summary', (req, res) => {
       remainingEpsilon: remaining,
       consumptionPct: totalEps > 0 ? Math.round((usedEps / totalEps) * 1000) / 10 : 0,
       unreadAlertCount: unread,
+    },
+    evaluation: {
+      evaluatedQueries: stats.totalQueries,
+      preventedDisclosures: stats.blockedQueries,
+      dpProtectedReleases: evalStats.dpProtectedReleases,
+      highRiskProbes: evalStats.highRiskProbes,
+      highRiskBlocked: evalStats.highRiskBlocked,
+      avgMonitoringMs: latencyStats.avgExecutionMs,
+      monitoredEvents: latencyStats.monitoredEvents,
     },
     charts: {
       dailyActivity: daily,

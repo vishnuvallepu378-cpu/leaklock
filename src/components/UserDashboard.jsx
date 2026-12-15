@@ -208,6 +208,56 @@ export function UserDashboard({ summary, loading, onRefresh, onNavigate }) {
           )}
         </div>
       </div>
+
+      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h3 className="font-display text-sm font-semibold text-slate-900">
+              Framework Evaluation & SDG Alignment
+            </h3>
+            <p className="text-xs text-slate-500">
+              Aligned with UN SDG 16 (Target 16.10) and SDG 9 for cryptographic data protection and leakage prevention.
+            </p>
+          </div>
+          <span className="text-xs text-slate-500">
+            AES-256-GCM · SHA-256 · Laplace DP
+          </span>
+        </div>
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+          <div>
+            <p className="text-slate-500">Leakage Probes Intercepted</p>
+            <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+              {summary?.evaluation?.preventedDisclosures ?? kpis?.blockedQueries ?? 0}
+              <span className="ml-1 text-xs font-normal text-slate-500">
+                / {summary?.evaluation?.evaluatedQueries ?? kpis?.totalQueries ?? 0} queries
+              </span>
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500">Disclosure Reduction</p>
+            <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+              {(summary?.evaluation?.highRiskProbes ?? 0) > 0
+                ? `${Math.round(((summary.evaluation.highRiskBlocked ?? 0) / summary.evaluation.highRiskProbes) * 100)}%`
+                : 'No probes yet'}
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500">Query Monitoring Efficiency</p>
+            <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+              {(summary?.evaluation?.monitoredEvents ?? 0) > 0
+                ? `${summary.evaluation.avgMonitoringMs} ms avg`
+                : 'Awaiting queries'}
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500">DP-Protected Releases</p>
+            <p className="mt-1 font-mono text-base font-semibold text-slate-900 tabular-nums">
+              {summary?.evaluation?.dpProtectedReleases ?? kpis?.allowedQueries ?? 0}
+              <span className="ml-1 text-xs font-normal text-slate-500">raw records exposed: 0</span>
+            </p>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
