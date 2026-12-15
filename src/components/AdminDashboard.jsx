@@ -1,24 +1,33 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   Building2,
+  Check,
   CheckCircle2,
   Database,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   History,
   KeyRound,
   Lock,
+  Pencil,
+  Search,
   ShieldCheck,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
-import { apiFetch, encodeJsonBody } from '../api/client.js';
+import { apiFetch, downloadBinaryFile, encodeJsonBody } from '../api/client.js';
 
 export function AdminDashboard({
   currentUser,
+  activeBranchId,
+  onSelectBranch,
+  onBranchesChanged,
   onBudgetChanged,
   onOpenFullHistory,
 }) {
@@ -34,12 +43,14 @@ export function AdminDashboard({
   const [showServerPasscode, setShowServerPasscode] = useState(false);
 
   const [branches, setBranches] = useState([]);
+  const [branchSearch, setBranchSearch] = useState('');
+  const [branchStatusFilter, setBranchStatusFilter] = useState('ALL');
   const [dbStatus, setDbStatus] = useState(null);
   const [dbFileNameInput, setDbFileNameInput] = useState('leaklock.db');
   const [newBranchName, setNewBranchName] = useState('');
   const [newBranchCode, setNewBranchCode] = useState('');
   const [newBranchPasscode, setNewBranchPasscode] = useState('');
-  const [newBranchDbFile, setNewBranchDbFile] = useState('leaklock.db');
+  const [newBranchThreshold, setNewBranchThreshold] = useState('75');
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -48,6 +59,11 @@ export function AdminDashboard({
   const [passcodeModalUser, setPasscodeModalUser] = useState(null);
   const [targetUserPasscode, setTargetUserPasscode] = useState('');
   const [showTargetPasscode, setShowTargetPasscode] = useState(false);
+  const [editBranchModal, setEditBranchModal] = useState(null);
+  const [editBranchName, setEditBranchName] = useState('');
+  const [editBranchActive, setEditBranchActive] = useState(true);
+  const [editBranchThreshold, setEditBranchThreshold] = useState('75');
+  const [editBranchAdminEmail, setEditBranchAdminEmail] = useState('');
   const [deleteBranchModal, setDeleteBranchModal] = useState(null);
   const [deleteBranchPasscode, setDeleteBranchPasscode] = useState('');
   const [showDeleteBranchPasscode, setShowDeleteBranchPasscode] = useState(false);
@@ -80,7 +96,7 @@ export function AdminDashboard({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeBranchId]);
 
   useEffect(() => {
     void loadAll();
@@ -266,17 +282,77 @@ export function AdminDashboard({
             name: newBranchName,
             code: newBranchCode,
             serverAdminPasscode: newBranchPasscode,
-            dbConnectionName: newBranchDbFile,
+            leakageThreshold: Number(newBranchThreshold || 75),
           }),
         }
       );
-      setNotice(`Branch "${res.branch.name}" (${res.branch.code}) created with a unique Server Admin Passcode.`);
+      setNotice(`Branch "${res.branch.name}" (${res.branch.code}) provisioned with isolated DB ${res.branch.dbConnectionName}.`);
       setNewBranchName('');
       setNewBranchCode('');
       setNewBranchPasscode('');
+      setNewBranchThreshold('75');
       await loadAll();
+      onBranchesChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create branch.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  function openEditBranch(b) {
+    setError(null);
+    setEditBranchModal(b);
+    setEditBranchName(b.name);
+    setEditBranchActive(Boolean(b.isActive));
+    setEditBranchThreshold(String(b.leakageThreshold ?? 75));
+    setEditBranchAdminEmail('');
+  }
+
+  async function handleUpdateBranch(e) {
+    e.preventDefault();
+    if (!editBranchModal) return;
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload = {
+        name: editBranchName,
+        isActive: editBranchActive,
+        leakageThreshold: Number(editBranchThreshold || 75),
+      };
+      if (editBranchAdminEmail.trim()) {
+        payload.assignAdminEmail = editBranchAdminEmail.trim();
+      }
+      const res = await apiFetch(`/api/admin/branches/${editBranchModal.id}`, {
+        method: 'PUT',
+        body: encodeJsonBody(payload),
+      });
+      setNotice(`Branch "${res.branch.name}" updated cleanly.`);
+      setEditBranchModal(null);
+      await loadAll();
+      onBranchesChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update branch.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleToggleBlockBranch(branch) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    const endpoint = branch.isActive
+      ? `/api/admin/branches/${branch.id}/block`
+      : `/api/admin/branches/${branch.id}/unblock`;
+    try {
+      const res = await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({}) });
+      setNotice(res.message);
+      await loadAll();
+      onBranchesChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to change branch block status.');
     } finally {
       setSavingAction(false);
     }
@@ -294,9 +370,13 @@ export function AdminDashboard({
         body: encodeJsonBody({ adminPasscode: deleteBranchPasscode }),
       });
       setNotice(res.message || `Branch "${deleteBranchModal.name}" deleted.`);
+      if ((activeBranchId ?? currentUser.branchId) === deleteBranchModal.id) {
+        onSelectBranch?.(currentUser.branchId);
+      }
       setDeleteBranchModal(null);
       setDeleteBranchPasscode('');
       await loadAll();
+      onBranchesChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete branch.');
     } finally {
@@ -349,36 +429,124 @@ export function AdminDashboard({
     }
   }
 
+  async function handleDownloadFile(url, fallbackName) {
+    setError(null);
+    try {
+      await downloadBinaryFile(url, fallbackName);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download report.');
+    }
+  }
+
   if (loading && !overview) {
     return <div className="py-12 text-center text-xs text-slate-500">Loading Admin Console...</div>;
   }
 
   const kpis = overview?.kpis;
+  const master = overview?.masterOverview;
+  const isSuperAdmin = Boolean(overview?.isSuperAdmin);
   const pendingReqs = overview?.passcodeRequests ?? [];
+
+  const filteredBranches = branches.filter((b) => {
+    const q = branchSearch.trim().toLowerCase();
+    const matchesText =
+      !q ||
+      b.name.toLowerCase().includes(q) ||
+      b.code.toLowerCase().includes(q) ||
+      String(b.dbConnectionName || '').toLowerCase().includes(q);
+    const matchesStatus =
+      branchStatusFilter === 'ALL' ||
+      (branchStatusFilter === 'ACTIVE' && b.isActive) ||
+      (branchStatusFilter === 'INACTIVE' && !b.isActive);
+    return matchesText && matchesStatus;
+  });
 
   return (
     <div className="space-y-6">
+      {isSuperAdmin && master && (
+        <div className="rounded-xl border border-slate-200 bg-[#0B1528] p-5 text-white shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-white">
+                Super Admin Multi-Branch Governance
+              </h2>
+              <p className="text-xs text-slate-400">
+                Cross-branch isolation metrics across {master.totalDatabases} dedicated branch database(s)
+              </p>
+            </div>
+            <span className="font-mono text-xs text-blue-300">
+              {master.activeBranches} Active · {master.inactiveBranches} Inactive
+            </span>
+          </div>
+          <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+            <div>
+              <p className="text-slate-400">Total Branches</p>
+              <p className="mt-1 font-mono text-xl font-semibold tabular-nums">{master.totalBranches}</p>
+            </div>
+            <div>
+              <p className="text-slate-400">Active / Inactive</p>
+              <p className="mt-1 font-mono text-xl font-semibold tabular-nums">
+                {master.activeBranches} / {master.inactiveBranches}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-400">Branch Databases</p>
+              <p className="mt-1 font-mono text-xl font-semibold tabular-nums">{master.totalDatabases}</p>
+            </div>
+            <div>
+              <p className="text-slate-400">Registered Users</p>
+              <p className="mt-1 font-mono text-xl font-semibold tabular-nums">{master.totalUsers}</p>
+            </div>
+            <div>
+              <p className="text-slate-400">Total Queries</p>
+              <p className="mt-1 font-mono text-xl font-semibold tabular-nums">{master.totalQueries}</p>
+            </div>
+            <div>
+              <p className="text-slate-400">Blocked / Incidents</p>
+              <p className="mt-1 font-mono text-xl font-semibold text-rose-300 tabular-nums">
+                {master.blockedQueries} / {master.detectedLeakageIncidents}
+              </p>
+            </div>
+          </div>
+          {overview?.branch && overview.branch.id !== currentUser.branchId && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-500/40 bg-blue-950/60 px-3 py-2 text-xs text-blue-100">
+              <span>
+                Currently Accessing Branch: <strong className="text-white">{overview.branch.name}</strong> ({overview.branch.code})
+                {!overview.branch.isActive && ' · BLOCKED'}
+              </span>
+              <button
+                type="button"
+                onClick={() => onSelectBranch?.(currentUser.branchId)}
+                className="rounded-md bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+              >
+                Return to {currentUser.branchName}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-          <p className="text-xs text-slate-500">Active Analysts</p>
+          <p className="text-xs text-slate-500">Branch Active Analysts</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
             {kpis?.activeUsers ?? 0} / {kpis?.totalUsers ?? 0}
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-          <p className="text-xs text-slate-500">Total Queries</p>
+          <p className="text-xs text-slate-500">Branch Total Queries</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
             {kpis?.totalQueries ?? 0}
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-          <p className="text-xs text-slate-500">Leakage Blocks</p>
+          <p className="text-xs text-slate-500">Branch Leakage Blocks</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-rose-700 tabular-nums">
             {kpis?.blockedQueries ?? 0}
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-          <p className="text-xs text-slate-500">Global Epsilon Consumed</p>
+          <p className="text-xs text-slate-500">Branch Epsilon Consumed</p>
           <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-900 tabular-nums">
             {(kpis?.totalEpsilonConsumed ?? 0).toFixed(2)} ε
           </p>
@@ -524,14 +692,52 @@ export function AdminDashboard({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={handleExportReport}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <Download className="h-3.5 w-3.5" />
-          Export Report
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleDownloadFile('/api/reports/branch?format=csv', 'leaklock-branch-report.csv')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Branch CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDownloadFile('/api/reports/branch?format=pdf', 'leaklock-branch-report.pdf')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            Branch PDF
+          </button>
+          {isSuperAdmin && (
+            <>
+              <button
+                type="button"
+                onClick={() => handleDownloadFile('/api/reports/admin?format=csv', 'leaklock-master-report.csv')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Master CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadFile('/api/reports/admin?format=pdf', 'leaklock-master-report.pdf')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                Master PDF
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={handleExportReport}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            JSON Audit
+          </button>
+        </div>
       </div>
 
       {tab === 'users' && overview && (
@@ -616,7 +822,10 @@ export function AdminDashboard({
                           className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 disabled:bg-slate-50"
                         >
                           <option value="User">User</option>
+                          <option value="Branch User">Branch User</option>
+                          <option value="Branch Admin">Branch Admin</option>
                           <option value="Admin">Admin</option>
+                          {isSuperAdmin && <option value="Super Admin">Super Admin</option>}
                         </select>
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
@@ -923,111 +1132,209 @@ export function AdminDashboard({
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-700 shrink-0">
-                <Building2 className="h-4 w-4" />
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 text-slate-700 shrink-0">
+                  <Building2 className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900">
+                    Multi-Branch Isolation & Provisioning
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Each branch receives an isolated physical database, read-only query credentials, leakage threshold, and distinct Server Admin Passcode.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="font-display text-sm font-semibold text-slate-900">
-                  Create Branch with Unique Server Admin Passcode
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Every branch enforces a distinct Server Admin Passcode and isolated administrator governance.
-                </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={branchSearch}
+                    onChange={(e) => setBranchSearch(e.target.value)}
+                    placeholder="Filter branches..."
+                    className="w-44 rounded-lg border border-slate-300 pl-8 pr-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={branchStatusFilter}
+                  onChange={(e) => setBranchStatusFilter(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                >
+                  <option value="ALL">All Status</option>
+                  <option value="ACTIVE">Active</option>
+                  <option value="INACTIVE">Inactive</option>
+                </select>
               </div>
             </div>
 
-            <form onSubmit={handleCreateBranch} className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <input
-                type="text"
-                required
-                value={newBranchName}
-                onChange={(e) => setNewBranchName(e.target.value)}
-                placeholder="Branch Name (e.g. Bengaluru Branch)"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-              />
-              <input
-                type="text"
-                value={newBranchCode}
-                onChange={(e) => setNewBranchCode(e.target.value)}
-                placeholder="Branch Code (e.g. blr-branch)"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-              />
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newBranchPasscode}
-                onChange={(e) => setNewBranchPasscode(e.target.value)}
-                placeholder="Unique Server Admin Passcode"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-              />
-              <div className="flex gap-2">
+            {isSuperAdmin && (
+              <form onSubmit={handleCreateBranch} className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <input
                   type="text"
-                  value={newBranchDbFile}
-                  onChange={(e) => setNewBranchDbFile(e.target.value)}
-                  placeholder="leaklock.db"
-                  className="w-28 flex-1 rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  required
+                  value={newBranchName}
+                  onChange={(e) => setNewBranchName(e.target.value)}
+                  placeholder="Branch Name (e.g. Bengaluru Branch)"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
                 />
-                <button
-                  type="submit"
-                  disabled={savingAction}
-                  className="rounded-lg bg-[#2563EB] px-3 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
-                >
-                  Add Branch
-                </button>
-              </div>
-            </form>
+                <input
+                  type="text"
+                  value={newBranchCode}
+                  onChange={(e) => setNewBranchCode(e.target.value)}
+                  placeholder="Branch Code (e.g. blr-branch)"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newBranchPasscode}
+                  onChange={(e) => setNewBranchPasscode(e.target.value)}
+                  placeholder="Unique Server Admin Passcode"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    step={1}
+                    value={newBranchThreshold}
+                    onChange={(e) => setNewBranchThreshold(e.target.value)}
+                    title="Leakage Alert Threshold (10-100)"
+                    placeholder="Threshold"
+                    className="w-24 rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingAction}
+                    className="flex-1 rounded-lg bg-[#2563EB] px-3 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
+                  >
+                    Create Branch
+                  </button>
+                </div>
+              </form>
+            )}
 
             <div className="overflow-x-auto rounded-lg border border-slate-200">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
                   <tr>
                     <th className="px-4 py-2.5">Branch</th>
-                    <th className="px-4 py-2.5">Code</th>
-                    <th className="px-4 py-2.5">Users</th>
-                    <th className="px-4 py-2.5">DB File</th>
-                    <th className="px-4 py-2.5">Unique Passcode</th>
-                    <th className="px-4 py-2.5 text-right">Action</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5">Isolated DB & User</th>
+                    <th className="px-4 py-2.5">Users · Datasets</th>
+                    <th className="px-4 py-2.5">Queries · Blocked</th>
+                    <th className="px-4 py-2.5">Threshold</th>
+                    <th className="px-4 py-2.5 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {branches.map((b) => {
+                  {filteredBranches.map((b) => {
                     const isMain = b.id === 1 || b.code === 'main';
                     const isCurrent = b.id === currentUser.branchId;
                     return (
                       <tr key={b.id} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-2.5 font-medium text-slate-900">{b.name}</td>
-                        <td className="px-4 py-2.5 font-mono text-slate-600">{b.code}</td>
-                        <td className="px-4 py-2.5 font-mono text-slate-700">{b.userCount}</td>
-                        <td className="px-4 py-2.5 font-mono text-slate-600">{b.dbConnectionName}</td>
                         <td className="px-4 py-2.5">
-                          <span className={b.hasUniquePasscode ? 'text-emerald-700 font-medium' : 'text-amber-700'}>
-                            {b.hasUniquePasscode ? 'Unique Passcode Active' : 'Server Default'}
+                          <p className="font-medium text-slate-900">
+                            {b.name} <span className="font-mono text-slate-500">({b.code})</span>
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {b.adminEmails || b.primaryAdminEmail
+                              ? `Admin(s): ${b.adminEmails || b.primaryAdminEmail}`
+                              : 'No branch admin assigned'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span className={b.isActive ? 'font-medium text-emerald-700' : 'font-medium text-rose-700'}>
+                            {b.isActive ? 'Active' : 'Blocked'}
                           </span>
                         </td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">
+                          <div>{b.dbConnectionName}</div>
+                          <div className="text-slate-400">{b.dbUser || `ll_branch_${b.id}_ro`}</div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700">
+                          {b.userCount} · {b.datasetCount ?? 0}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700">
+                          {b.totalQueries ?? 0} · {b.blockedQueries ?? 0}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700">
+                          {b.leakageThreshold ?? 75} / 100
+                        </td>
                         <td className="px-4 py-2.5 text-right">
-                          {isMain ? (
-                            <span className="text-[11px] text-slate-400">Default</span>
-                          ) : isCurrent ? (
-                            <span className="text-[11px] text-slate-400">Active Branch</span>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={savingAction}
-                              onClick={() => {
-                                 setError(null);
-                                 setDeleteBranchPasscode('');
-                                 setShowDeleteBranchPasscode(false);
-                                 setDeleteBranchModal(b);
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                              Delete
-                            </button>
-                          )}
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {isSuperAdmin && (
+                              (activeBranchId ?? currentUser.branchId) === b.id ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700">
+                                  <Check className="h-3 w-3" />
+                                  Accessing
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={savingAction}
+                                  onClick={() => {
+                                    onSelectBranch?.(b.id);
+                                    setNotice(`Switched active branch access to "${b.name}" (${b.code}).`);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  Access
+                                </button>
+                              )
+                            )}
+                            {isSuperAdmin && (
+                              <button
+                                type="button"
+                                disabled={savingAction}
+                                onClick={() => openEditBranch(b)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Edit
+                              </button>
+                            )}
+                            {isMain ? (
+                              <span className="text-[11px] text-slate-400 px-1">Default</span>
+                            ) : isCurrent ? (
+                              <span className="text-[11px] text-slate-400 px-1">Current</span>
+                            ) : isSuperAdmin ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={savingAction}
+                                  onClick={() => handleToggleBlockBranch(b)}
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-60 ${
+                                    b.isActive
+                                      ? 'border-amber-200 text-amber-800 hover:bg-amber-50'
+                                      : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                                  }`}
+                                >
+                                  <Ban className="h-3 w-3" />
+                                  {b.isActive ? 'Block' : 'Unblock'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingAction}
+                                  onClick={() => {
+                                    setError(null);
+                                    setDeleteBranchPasscode('');
+                                    setShowDeleteBranchPasscode(false);
+                                    setDeleteBranchModal(b);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Delete
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1114,10 +1421,12 @@ export function AdminDashboard({
             <div className="flex items-start justify-between">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900">
-                  Admin Authorization — Delete Branch
+                  Main Admin Authorization — Delete Branch
                 </h3>
                 <p className="text-xs text-slate-500">
                   {deleteBranchModal.name} ({deleteBranchModal.code})
+                  {(deleteBranchModal.adminEmails || deleteBranchModal.primaryAdminEmail) &&
+                    ` · Admin(s): ${deleteBranchModal.adminEmails || deleteBranchModal.primaryAdminEmail}`}
                 </p>
               </div>
               <button
@@ -1134,9 +1443,9 @@ export function AdminDashboard({
             </div>
 
             <p className="text-xs leading-relaxed text-slate-600">
-              Only an authorized Administrator can delete a branch. This hides the branch from login and sign-up lists,
-              clears its Server Admin Passcode, and deactivates {deleteBranchModal.userCount ?? 0} active user
-              account(s) while preserving the SHA-256 audit ledger.
+              Main Admins and Super Admins can delete any non-main admin branch. This hides the branch from login and
+              sign-up lists, clears its Server Admin Passcode, revokes active sessions, and deactivates{' '}
+              {deleteBranchModal.userCount ?? 0} user account(s) while preserving the SHA-256 audit ledger.
             </p>
 
             {error && (
@@ -1149,9 +1458,7 @@ export function AdminDashboard({
             <form onSubmit={handleDeleteBranch} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  {currentUser.branchId === 1 || currentUser.branchCode === 'main'
-                    ? 'Admin Login Passcode or Branch Server Admin Passcode'
-                    : 'Target Branch Server Admin Passcode'}
+                  Main Admin Login Passcode, Main Server Passcode, or Target Branch Passcode
                 </label>
                 <div className="relative">
                   <input
@@ -1160,7 +1467,7 @@ export function AdminDashboard({
                     autoComplete="off"
                     value={deleteBranchPasscode}
                     onChange={(e) => setDeleteBranchPasscode(e.target.value)}
-                    placeholder="Enter Admin passcode to authorize deletion"
+                    placeholder="Enter Main Admin or Branch passcode to confirm"
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
                   />
                   <button
@@ -1191,6 +1498,101 @@ export function AdminDashboard({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   {savingAction ? 'Deleting...' : 'Confirm Delete Branch'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {editBranchModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Edit Branch Governance
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {editBranchModal.name} ({editBranchModal.code}) · {editBranchModal.dbConnectionName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditBranchModal(null)}
+                className="rounded-md p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateBranch} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Branch Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editBranchName}
+                  onChange={(e) => setEditBranchName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Leakage Alert Threshold (10 – 100)
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  max={100}
+                  step={1}
+                  required
+                  value={editBranchThreshold}
+                  onChange={(e) => setEditBranchThreshold(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              {editBranchModal.id !== 1 && editBranchModal.id !== currentUser.branchId && (
+                <label className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-xs">
+                  <span className="font-medium text-slate-700">Branch Active Status</span>
+                  <input
+                    type="checkbox"
+                    checked={editBranchActive}
+                    onChange={(e) => setEditBranchActive(e.target.checked)}
+                    className="h-4 w-4 accent-blue-600"
+                  />
+                </label>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Assign Branch Admin by Email (optional)
+                </label>
+                <input
+                  type="email"
+                  value={editBranchAdminEmail}
+                  onChange={(e) => setEditBranchAdminEmail(e.target.value)}
+                  placeholder="existing.user@org.com"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditBranchModal(null)}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingAction}
+                  className="rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-60"
+                >
+                  {savingAction ? 'Saving...' : 'Save Branch Settings'}
                 </button>
               </div>
             </form>

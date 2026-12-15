@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { getActiveDbStatus, getDb } from '../db.js';
-import { requireAuth } from '../middleware/auth.js';
+import { getActiveDbStatus, getDb, provisionBranchStorage } from '../db.js';
+import { isAdminRole, requireAuth } from '../middleware/auth.js';
 import { appendAuditLog } from '../services/auditLogger.js';
 import { generateRandomToken, hashPassword, sha256Hex, verifyPassword } from '../services/crypto.js';
 import { branchPasscodeFingerprint, verifyServerAdminPasscode } from '../services/passcode.js';
@@ -73,7 +73,7 @@ router.get('/config', (_req, res) => {
     .prepare(
       `SELECT COUNT(*) AS cnt FROM users u
        INNER JOIN roles r ON r.id = u.role_id
-       WHERE r.name = 'Admin'`
+       WHERE r.name IN ('Admin', 'Super Admin', 'Branch Admin')`
     )
     .get().cnt;
 
@@ -85,11 +85,11 @@ router.get('/config', (_req, res) => {
 
   const branches = db
     .prepare(
-      `SELECT b.id, b.name, b.code, b.server_admin_passcode_hash,
+      `SELECT b.id, b.name, b.code, COALESCE(b.is_active, 1) AS is_active, b.server_admin_passcode_hash,
               (SELECT COUNT(*) FROM users u INNER JOIN roles r ON r.id = u.role_id
-               WHERE u.branch_id = b.id AND r.name = 'Admin') AS admin_count
+               WHERE u.branch_id = b.id AND r.name IN ('Admin', 'Super Admin', 'Branch Admin')) AS admin_count
        FROM branches b
-       WHERE b.deleted_at IS NULL
+       WHERE b.deleted_at IS NULL AND COALESCE(b.is_active, 1) = 1
        ORDER BY b.id ASC`
     )
     .all();
@@ -106,6 +106,7 @@ router.get('/config', (_req, res) => {
       id: b.id,
       name: b.name,
       code: b.code,
+      isActive: Boolean(b.is_active),
       hasAdmin: b.admin_count > 0,
       passcodeConfigured: Boolean(b.server_admin_passcode_hash) || envConfigured,
     })),
@@ -159,9 +160,15 @@ router.post('/register', (req, res) => {
   const username = rawUsername || email.split('@')[0].replace(/[^a-z0-9_.-]+/g, '_').slice(0, 24) || 'analyst';
   const db = getDb();
 
-  const branch = db.prepare(`SELECT id, code FROM branches WHERE id = ? AND deleted_at IS NULL`).get(branchId);
+  const branch = db
+    .prepare(`SELECT id, code, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
   if (!branch) {
     res.status(400).json({ error: 'Selected branch was not found.' });
+    return;
+  }
+  if (!branch.is_active) {
+    res.status(403).json({ error: 'Selected branch is currently inactive.' });
     return;
   }
   if (db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email)) {
@@ -293,6 +300,13 @@ router.post('/login', (req, res) => {
     res.status(403).json({ error: 'Your account has been deactivated. Contact an administrator.' });
     return;
   }
+  const branchState = db
+    .prepare(`SELECT deleted_at, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ?`)
+    .get(user.branch_id);
+  if (!branchState || branchState.deleted_at || !branchState.is_active) {
+    res.status(403).json({ error: 'Your branch is currently inactive or archived. Contact the Super Administrator.' });
+    return;
+  }
 
   const session = createSession(db, user.id, rememberMe, req);
   appendAuditLog(db, {
@@ -362,23 +376,26 @@ function handleAdminSignup(req, res) {
 
     const insertedBranch = db
       .prepare(
-        `INSERT INTO branches (name, code, server_admin_passcode_hash, server_admin_passcode_fp)
-         VALUES (?, ?, ?, ?)`
+        `INSERT INTO branches (name, code, server_admin_passcode_hash, server_admin_passcode_fp, is_active, leakage_threshold)
+         VALUES (?, ?, ?, ?, 1, 75.0)`
       )
       .run(branchName, rawCode, hashPassword(branchPasscode), fp);
     branchId = Number(insertedBranch.lastInsertRowid);
+    provisionBranchStorage(db, branchId, rawCode);
   } else {
     branchId = Number(body.branchId || 1);
-    const branch = db.prepare(`SELECT id FROM branches WHERE id = ? AND deleted_at IS NULL`).get(branchId);
-    if (!branch) {
-      res.status(400).json({ error: 'Selected branch was not found.' });
+    const branch = db
+      .prepare(`SELECT id, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ? AND deleted_at IS NULL`)
+      .get(branchId);
+    if (!branch || !branch.is_active) {
+      res.status(400).json({ error: 'Selected branch was not found or is inactive.' });
       return;
     }
     const existingAdminCount = db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM users u
          INNER JOIN roles r ON r.id = u.role_id
-         WHERE r.name = 'Admin' AND u.branch_id = ?`
+         WHERE r.name IN ('Admin', 'Super Admin', 'Branch Admin') AND u.branch_id = ?`
       )
       .get(branchId).cnt;
 
@@ -483,13 +500,20 @@ router.post('/google', async (req, res) => {
   const db = getDb();
   const email = payload.email.toLowerCase();
   const existing = db
-    .prepare(`SELECT id, is_active FROM users WHERE google_sub = ? OR LOWER(email) = ?`)
+    .prepare(`SELECT id, is_active, branch_id FROM users WHERE google_sub = ? OR LOWER(email) = ?`)
     .get(payload.sub, email);
 
   let userId;
   if (existing) {
     if (!existing.is_active) {
       res.status(403).json({ error: 'Account deactivated by administrator.' });
+      return;
+    }
+    const branchState = db
+      .prepare(`SELECT deleted_at, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ?`)
+      .get(existing.branch_id);
+    if (!branchState || branchState.deleted_at || !branchState.is_active) {
+      res.status(403).json({ error: 'Your branch is currently inactive or archived.' });
       return;
     }
     db.prepare(`UPDATE users SET google_sub = ?, email_verified = 1, updated_at = datetime('now') WHERE id = ?`).run(
@@ -674,7 +698,7 @@ router.get('/me', requireAuth, (req, res) => {
 
 router.post('/change-password', requireAuth, (req, res) => {
   const db = getDb();
-  if (req.auth.role !== 'Admin') {
+  if (!isAdminRole(req.auth.role)) {
     appendAuditLog(db, {
       userId: req.auth.id,
       action: 'UNAUTHORIZED_PASSCODE_CHANGE_ATTEMPT',

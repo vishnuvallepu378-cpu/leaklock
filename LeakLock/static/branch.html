@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeakLock — Branch Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">LeakLock Branch</div>
+      <a class="nav-link" href="/static/admin.html">Super Admin</a>
+      <a class="nav-link active" href="/static/branch.html">Branch Overview</a>
+      <a class="nav-link" href="/static/database.html">Database Manager</a>
+      <a class="nav-link" href="/static/query.html">Query Analyzer</a>
+      <a class="nav-link" href="/static/leakage.html">Leakage Monitor</a>
+      <button id="logoutBtn" class="secondary" style="margin-top:auto;">Sign Out</button>
+    </aside>
+    <main class="main">
+      <div class="header">
+        <h1 id="branchTitle">Branch Dashboard</h1>
+        <span id="dbBadge" style="font-size:12px; color:#64748B;"></span>
+      </div>
+      <div class="grid" id="branchKpis"></div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Recent Branch Activity</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Dataset</th><th>Operation</th><th>Attribute</th><th>Status</th><th>Risk Score</th></tr></thead>
+          <tbody id="recentRows"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <script type="module">
+    import { apiRequest, createCell, requireSession, signOut } from '/static/app.js';
+    document.getElementById('logoutBtn').addEventListener('click', signOut);
+    if (await requireSession()) {
+      const data = await apiRequest('/branch/dashboard');
+      document.getElementById('branchTitle').textContent = `${data.branch.name} (${data.branch.branch_code})`;
+      document.getElementById('dbBadge').textContent = `DB: ${data.branch.db_name} · Connected`;
+      const grid = document.getElementById('branchKpis');
+      for (const [label, val] of [
+        ['Tables', data.metrics.total_tables],
+        ['Total Queries', data.metrics.total_queries],
+        ['Blocked Queries', data.metrics.blocked_queries],
+        ['Remaining Epsilon', `${data.metrics.remaining_epsilon} / ${data.metrics.total_epsilon}`],
+        ['Mean Leakage Score', data.metrics.cumulative_leakage_score],
+      ]) {
+        const c = document.createElement('div');
+        c.className = 'card';
+        c.innerHTML = `<p class="kpi-label"></p><p class="kpi-val"></p>`;
+        c.querySelector('.kpi-label').textContent = label;
+        c.querySelector('.kpi-val').textContent = val;
+        grid.appendChild(c);
+      }
+      const tbody = document.getElementById('recentRows');
+      for (const a of data.recent_activities) {
+        const tr = document.createElement('tr');
+        tr.append(createCell(a.id), createCell(a.dataset_name), createCell(a.operation_type), createCell(a.target_attribute), createCell(a.status), createCell(a.risk_score));
+        tbody.appendChild(tr);
+      }
+    }
+  </script>
+</body>
+</html>

@@ -1,4 +1,5 @@
-import { Menu, Plus } from 'lucide-react';
+import { Building2, Menu, Plus } from 'lucide-react';
+import { isSuperAdminUser } from '../api/client.js';
 
 const TAB_TITLES = {
   dashboard: {
@@ -7,7 +8,11 @@ const TAB_TITLES = {
   },
   query: {
     title: 'Analytical Query Workspace',
-    subtitle: 'Single-aggregate differentially private queries on the employees dataset',
+    subtitle: 'Single-aggregate differentially private queries on isolated branch datasets',
+  },
+  database: {
+    title: 'Branch Database Manager',
+    subtitle: 'Isolated branch storage, CSV dataset uploads, and schema inspection',
   },
   history: {
     title: 'Query Audit & History',
@@ -32,6 +37,10 @@ const TAB_TITLES = {
 };
 
 export function TopBar({
+  user,
+  branches = [],
+  activeBranchId,
+  onSelectBranch,
   activeTab,
   remainingEpsilon,
   totalEpsilon,
@@ -39,6 +48,7 @@ export function TopBar({
   onNewQuery,
 }) {
   const meta = TAB_TITLES[activeTab];
+  const canSwitchBranch = isSuperAdminUser(user) && branches.length > 0;
 
   return (
     <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-slate-200 bg-white px-4 sm:px-6">
@@ -60,6 +70,25 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-3 shrink-0">
+        {canSwitchBranch && (
+          <div className="hidden md:flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs">
+            <Building2 className="h-3.5 w-3.5 text-blue-600 shrink-0" />
+            <span className="text-slate-500">Branch:</span>
+            <select
+              aria-label="Active Branch Access"
+              value={activeBranchId ?? user.branchId}
+              onChange={(e) => onSelectBranch?.(Number(e.target.value))}
+              className="bg-transparent font-medium text-slate-900 focus:outline-none"
+            >
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name} ({b.code}){b.isActive ? '' : ' [BLOCKED]'}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
         <div className="hidden sm:flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs">
           <span className="text-slate-500">Remaining Budget</span>
           <span className="font-mono font-semibold text-slate-900 tabular-nums">

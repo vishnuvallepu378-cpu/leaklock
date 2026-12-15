@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeakLock — Database Manager</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">LeakLock DB</div>
+      <a class="nav-link" href="/static/admin.html">Super Admin</a>
+      <a class="nav-link" href="/static/branch.html">Branch Overview</a>
+      <a class="nav-link active" href="/static/database.html">Database Manager</a>
+      <a class="nav-link" href="/static/query.html">Query Analyzer</a>
+      <a class="nav-link" href="/static/leakage.html">Leakage Monitor</a>
+      <button id="logoutBtn" class="secondary" style="margin-top:auto;">Sign Out</button>
+    </aside>
+    <main class="main">
+      <div class="header">
+        <h1>Isolated Branch Database Manager</h1>
+        <span id="dbMeta" style="font-size:12px; color:#64748B;"></span>
+      </div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Upload CSV Dataset</h2>
+        <form id="csvForm">
+          <input id="tblName" required placeholder="Table name (e.g. claims_data)" />
+          <textarea id="csvInput" rows="4" required placeholder="region,tier,amount&#10;North,Gold,12000"></textarea>
+          <button type="submit">Import CSV into Branch DB</button>
+        </form>
+        <div id="csvMsg"></div>
+      </div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Branch Tables</h2>
+        <table>
+          <thead><tr><th>Table</th><th>Rows</th><th>Columns</th></tr></thead>
+          <tbody id="tableRows"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <script type="module">
+    import { apiRequest, createCell, requireSession, signOut } from '/static/app.js';
+    document.getElementById('logoutBtn').addEventListener('click', signOut);
+    if (await requireSession()) {
+      async function loadTables() {
+        const res = await apiRequest('/database/tables');
+        document.getElementById('dbMeta').textContent = `Database: ${res.db_name}`;
+        const tbody = document.getElementById('tableRows');
+        tbody.innerHTML = '';
+        for (const t of res.tables) {
+          const tr = document.createElement('tr');
+          tr.append(
+            createCell(t.table_name),
+            createCell(t.row_count),
+            createCell(t.columns.map((c) => `${c.name} (${c.type})`).join(', '))
+          );
+          tbody.appendChild(tr);
+        }
+      }
+      document.getElementById('csvForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const msg = document.getElementById('csvMsg');
+        msg.innerHTML = '';
+        try {
+          const res = await apiRequest('/database/upload', {
+            method: 'POST',
+            body: JSON.stringify({
+              table_name: document.getElementById('tblName').value,
+              csv_content: document.getElementById('csvInput').value,
+            }),
+          });
+          const ok = document.createElement('div');
+          ok.className = 'notice ok';
+          ok.textContent = `Imported ${res.row_count} rows into ${res.table_name}.`;
+          msg.appendChild(ok);
+          await loadTables();
+        } catch (err) {
+          const er = document.createElement('div');
+          er.className = 'notice err';
+          er.textContent = err.message;
+          msg.appendChild(er);
+        }
+      });
+      await loadTables();
+    }
+  </script>
+</body>
+</html>

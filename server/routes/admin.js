@@ -1,6 +1,19 @@
 import { Router } from 'express';
-import { getActiveDbStatus, getDb, switchSqliteDbFile } from '../db.js';
-import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import {
+  closeBranchDataDb,
+  getActiveDbStatus,
+  getDb,
+  provisionBranchStorage,
+  switchSqliteDbFile,
+} from '../db.js';
+import {
+  isAdminRole,
+  isSuperAdminAuth,
+  requireAdmin,
+  requireAuth,
+  requireSuperAdmin,
+  resolveTargetBranchId,
+} from '../middleware/auth.js';
 import { appendAuditLog, getSanitizedAuditLogs, verifyAuditHashChain } from '../services/auditLogger.js';
 import { hashPassword, verifyPassword } from '../services/crypto.js';
 import { branchPasscodeFingerprint, verifyServerAdminPasscode } from '../services/passcode.js';
@@ -12,7 +25,8 @@ const BRANCH_CODE_RE = /^[a-z0-9][a-z0-9_-]{1,30}$/;
 
 router.get('/overview', (req, res) => {
   const db = getDb();
-  const branchId = req.auth.branchId;
+  const branchId = resolveTargetBranchId(req, res, db);
+  if (!branchId) return;
 
   const userStats = db
     .prepare(
@@ -132,12 +146,57 @@ router.get('/overview', (req, res) => {
     .get(branchId);
 
   const auditVerification = verifyAuditHashChain(db);
+  const branchMeta = db
+    .prepare(
+      `SELECT id, name, code, COALESCE(is_active, 1) AS isActive,
+              COALESCE(leakage_threshold, 75.0) AS leakageThreshold,
+              db_connection_name AS dbName, db_user AS dbUser
+       FROM branches WHERE id = ?`
+    )
+    .get(branchId);
+
+  let masterOverview = null;
+  if (req.auth.isSuperAdmin) {
+    const branchCounts = db
+      .prepare(
+        `SELECT COUNT(*) AS totalBranches,
+                COALESCE(SUM(CASE WHEN COALESCE(is_active, 1) = 1 THEN 1 ELSE 0 END), 0) AS activeBranches,
+                COALESCE(SUM(CASE WHEN COALESCE(is_active, 1) = 0 THEN 1 ELSE 0 END), 0) AS inactiveBranches
+         FROM branches WHERE deleted_at IS NULL`
+      )
+      .get();
+    const globalUsers = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get().cnt;
+    const globalQueries = db
+      .prepare(
+        `SELECT COUNT(*) AS totalQueries,
+                COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) AS blockedQueries
+         FROM queries WHERE deleted_at IS NULL`
+      )
+      .get();
+    const globalAlerts = db.prepare(`SELECT COUNT(*) AS cnt FROM leakage_alerts`).get().cnt;
+    masterOverview = {
+      totalBranches: branchCounts.totalBranches,
+      activeBranches: branchCounts.activeBranches,
+      inactiveBranches: branchCounts.inactiveBranches,
+      totalDatabases: branchCounts.totalBranches,
+      totalUsers: globalUsers,
+      totalQueries: globalQueries.totalQueries,
+      blockedQueries: globalQueries.blockedQueries,
+      detectedLeakageIncidents: globalAlerts,
+    };
+  }
 
   res.json({
+    isSuperAdmin: req.auth.isSuperAdmin,
+    masterOverview,
     branch: {
       id: branchId,
-      name: req.auth.branchName,
-      code: req.auth.branchCode,
+      name: branchMeta?.name || req.auth.branchName,
+      code: branchMeta?.code || req.auth.branchCode,
+      isActive: Boolean(branchMeta?.isActive ?? 1),
+      leakageThreshold: branchMeta?.leakageThreshold ?? 75.0,
+      dbName: branchMeta?.dbName || `leaklock_branch_${branchId}.db`,
+      dbUser: branchMeta?.dbUser || `ll_branch_${branchId}_ro`,
     },
     kpis: {
       totalUsers: userStats.totalUsers,
@@ -205,11 +264,16 @@ router.patch('/users/:id/status', (req, res) => {
   }
 
   const db = getDb();
-  const result = db
-    .prepare(`UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ? AND branch_id = ?`)
-    .run(isActive ? 1 : 0, targetUserId, req.auth.branchId);
+  const result = isSuperAdminAuth(req.auth)
+    ? db.prepare(`UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        isActive ? 1 : 0,
+        targetUserId
+      )
+    : db
+        .prepare(`UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ? AND branch_id = ?`)
+        .run(isActive ? 1 : 0, targetUserId, req.auth.branchId);
   if (result.changes === 0) {
-    res.status(404).json({ error: 'User not found in your branch.' });
+    res.status(404).json({ error: 'User not found.' });
     return;
   }
 
@@ -231,11 +295,16 @@ router.patch('/users/:id/status', (req, res) => {
 router.patch('/users/:id/role', (req, res) => {
   const targetUserId = Number(req.params.id);
   const { role } = req.body ?? {};
-  if (!Number.isInteger(targetUserId) || targetUserId <= 0 || (role !== 'Admin' && role !== 'User')) {
-    res.status(400).json({ error: 'Valid user ID and role ("Admin" or "User") are required.' });
+  const allowedRoles = new Set(['Admin', 'User', 'Super Admin', 'Branch Admin', 'Branch User']);
+  if (!Number.isInteger(targetUserId) || targetUserId <= 0 || !allowedRoles.has(role)) {
+    res.status(400).json({ error: 'Valid user ID and recognized LeakLock role are required.' });
     return;
   }
-  if (targetUserId === req.auth.id && role !== 'Admin') {
+  if (role === 'Super Admin' && !req.auth.isSuperAdmin) {
+    res.status(403).json({ error: 'Only a Super Administrator can assign the Super Admin role.' });
+    return;
+  }
+  if (targetUserId === req.auth.id && !isAdminRole(role)) {
     res.status(400).json({ error: 'Administrators cannot demote themselves while signed in.' });
     return;
   }
@@ -247,11 +316,16 @@ router.patch('/users/:id/role', (req, res) => {
     return;
   }
 
-  const result = db
-    .prepare(`UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ? AND branch_id = ?`)
-    .run(roleRow.id, targetUserId, req.auth.branchId);
+  const result = isSuperAdminAuth(req.auth)
+    ? db.prepare(`UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        roleRow.id,
+        targetUserId
+      )
+    : db
+        .prepare(`UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ? AND branch_id = ?`)
+        .run(roleRow.id, targetUserId, req.auth.branchId);
   if (result.changes === 0) {
-    res.status(404).json({ error: 'User not found in your branch.' });
+    res.status(404).json({ error: 'User not found.' });
     return;
   }
 
@@ -274,16 +348,24 @@ router.patch('/users/:id/budget', (req, res) => {
   }
 
   const db = getDb();
-  const current = db
-    .prepare(
-      `SELECT pb.total_epsilon, pb.used_epsilon
-       FROM privacy_budgets pb
-       INNER JOIN users u ON u.id = pb.user_id
-       WHERE pb.user_id = ? AND u.branch_id = ?`
-    )
-    .get(targetUserId, req.auth.branchId);
+  const current = isSuperAdminAuth(req.auth)
+    ? db
+        .prepare(
+          `SELECT pb.total_epsilon, pb.used_epsilon
+           FROM privacy_budgets pb
+           WHERE pb.user_id = ?`
+        )
+        .get(targetUserId)
+    : db
+        .prepare(
+          `SELECT pb.total_epsilon, pb.used_epsilon
+           FROM privacy_budgets pb
+           INNER JOIN users u ON u.id = pb.user_id
+           WHERE pb.user_id = ? AND u.branch_id = ?`
+        )
+        .get(targetUserId, req.auth.branchId);
   if (!current) {
-    res.status(404).json({ error: 'Privacy budget record not found in your branch.' });
+    res.status(404).json({ error: 'Privacy budget record not found.' });
     return;
   }
   if (val < current.used_epsilon) {
@@ -322,9 +404,11 @@ router.post('/users/:id/passcode', (req, res) => {
   }
 
   const db = getDb();
-  const target = db.prepare(`SELECT id, email FROM users WHERE id = ? AND branch_id = ?`).get(targetUserId, req.auth.branchId);
+  const target = isSuperAdminAuth(req.auth)
+    ? db.prepare(`SELECT id, email FROM users WHERE id = ?`).get(targetUserId)
+    : db.prepare(`SELECT id, email FROM users WHERE id = ? AND branch_id = ?`).get(targetUserId, req.auth.branchId);
   if (!target) {
-    res.status(404).json({ error: 'User not found in your branch.' });
+    res.status(404).json({ error: 'User not found.' });
     return;
   }
 
@@ -387,7 +471,8 @@ router.post('/passcode-requests/:id/dismiss', (req, res) => {
 
 router.get('/settings/admin-passcode', (req, res) => {
   const db = getDb();
-  const branchId = req.auth.branchId;
+  const branchId = resolveTargetBranchId(req, res, db);
+  if (!branchId) return;
   const branchRow = db
     .prepare(`SELECT id, name, code, server_admin_passcode_hash, updated_at FROM branches WHERE id = ?`)
     .get(branchId);
@@ -415,7 +500,9 @@ router.post('/settings/admin-passcode', (req, res) => {
   }
 
   const db = getDb();
-  const branchId = req.auth.branchId;
+  const branchId = resolveTargetBranchId(req, res, db);
+  if (!branchId) return;
+  const branchName = req.targetBranch?.name || req.auth.branchName;
   const trimmed = newPasscode.trim();
   const fp = branchPasscodeFingerprint(db, trimmed);
   const conflict = db
@@ -443,13 +530,14 @@ router.post('/settings/admin-passcode', (req, res) => {
     envPasscodeActive: Boolean(process.env.LEAKLOCK_ADMIN_PASSCODE?.trim()),
     dbPasscodeSet: true,
     branchPasscodeSet: true,
-    message: `Unique Server Admin Passcode updated for ${req.auth.branchName}.`,
+    message: `Unique Server Admin Passcode updated for ${branchName}.`,
   });
 });
 
 router.post('/settings/admin-passcode/reset', (req, res) => {
   const db = getDb();
-  const branchId = req.auth.branchId;
+  const branchId = resolveTargetBranchId(req, res, db);
+  if (!branchId) return;
   db.prepare(
     `UPDATE branches SET server_admin_passcode_hash = NULL, server_admin_passcode_fp = NULL, updated_at = datetime('now') WHERE id = ?`
   ).run(branchId);
@@ -470,24 +558,84 @@ router.post('/settings/admin-passcode/reset', (req, res) => {
   });
 });
 
-router.get('/branches', (_req, res) => {
+router.get('/master-overview', requireSuperAdmin, (_req, res) => {
   const db = getDb();
-  const rows = db
+  const branchCounts = db
     .prepare(
-      `SELECT b.id, b.name, b.code, b.db_connection_name AS dbConnectionName,
-              CASE WHEN b.server_admin_passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS hasUniquePasscode,
-              b.created_at AS createdAt, b.updated_at AS updatedAt,
-              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.is_active = 1) AS userCount
+      `SELECT COUNT(*) AS totalBranches,
+              COALESCE(SUM(CASE WHEN COALESCE(is_active, 1) = 1 THEN 1 ELSE 0 END), 0) AS activeBranches,
+              COALESCE(SUM(CASE WHEN COALESCE(is_active, 1) = 0 THEN 1 ELSE 0 END), 0) AS inactiveBranches
+       FROM branches WHERE deleted_at IS NULL`
+    )
+    .get();
+  const totalUsers = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get().cnt;
+  const queryTotals = db
+    .prepare(
+      `SELECT COUNT(*) AS totalQueries,
+              COALESCE(SUM(CASE WHEN status = 'Blocked' THEN 1 ELSE 0 END), 0) AS blockedQueries
+       FROM queries WHERE deleted_at IS NULL`
+    )
+    .get();
+  const detectedLeakageIncidents = db.prepare(`SELECT COUNT(*) AS cnt FROM leakage_alerts`).get().cnt;
+  const branches = db
+    .prepare(
+      `SELECT b.id, b.name, b.code, COALESCE(b.is_active, 1) AS isActive,
+              b.db_connection_name AS dbConnectionName, b.db_user AS dbUser,
+              COALESCE(b.leakage_threshold, 75.0) AS leakageThreshold,
+              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id) AS userCount,
+              (SELECT COUNT(*) FROM queries q INNER JOIN users u ON u.id = q.user_id WHERE u.branch_id = b.id AND q.deleted_at IS NULL) AS totalQueries,
+              (SELECT COUNT(*) FROM queries q INNER JOIN users u ON u.id = q.user_id WHERE u.branch_id = b.id AND q.status = 'Blocked' AND q.deleted_at IS NULL) AS blockedQueries,
+              (SELECT COUNT(*) FROM leakage_alerts a INNER JOIN users u ON u.id = a.user_id WHERE u.branch_id = b.id) AS leakageIncidentCount
        FROM branches b
        WHERE b.deleted_at IS NULL
        ORDER BY b.id ASC`
     )
     .all();
 
-  res.json({ branches: rows });
+  res.json({
+    ...branchCounts,
+    totalDatabases: branchCounts.totalBranches,
+    totalUsers,
+    totalQueries: queryTotals.totalQueries,
+    blockedQueries: queryTotals.blockedQueries,
+    detectedLeakageIncidents,
+    branches: branches.map((b) => ({ ...b, isActive: Boolean(b.isActive) })),
+  });
 });
 
-router.post('/branches', (req, res) => {
+router.get('/branches', (req, res) => {
+  const db = getDb();
+  const whereClause = isSuperAdminAuth(req.auth) ? 'b.deleted_at IS NULL' : 'b.deleted_at IS NULL AND b.id = ?';
+  const params = isSuperAdminAuth(req.auth) ? [] : [req.auth.branchId];
+  const rows = db
+    .prepare(
+      `SELECT b.id, b.name, b.code, b.db_connection_name AS dbConnectionName,
+              b.db_user AS dbUser, COALESCE(b.is_active, 1) AS isActive,
+              COALESCE(b.leakage_threshold, 75.0) AS leakageThreshold,
+              CASE WHEN b.server_admin_passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS hasUniquePasscode,
+              b.created_at AS createdAt, b.updated_at AS updatedAt,
+              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.is_active = 1) AS userCount,
+              (SELECT COUNT(*) FROM branch_datasets bd WHERE bd.branch_id = b.id) AS datasetCount,
+              (SELECT COUNT(*) FROM queries q INNER JOIN users u ON u.id = q.user_id WHERE u.branch_id = b.id AND q.deleted_at IS NULL) AS totalQueries,
+              (SELECT COUNT(*) FROM queries q INNER JOIN users u ON u.id = q.user_id WHERE u.branch_id = b.id AND q.status = 'Blocked' AND q.deleted_at IS NULL) AS blockedQueries,
+              (SELECT COUNT(*) FROM leakage_alerts a INNER JOIN users u ON u.id = a.user_id WHERE u.branch_id = b.id) AS leakageIncidentCount,
+              (SELECT u.email FROM users u INNER JOIN roles r ON r.id = u.role_id
+               WHERE u.branch_id = b.id AND r.name IN ('Admin', 'Branch Admin', 'Super Admin')
+               ORDER BY u.id ASC LIMIT 1) AS primaryAdminEmail,
+              (SELECT GROUP_CONCAT(u.email, ', ') FROM users u INNER JOIN roles r ON r.id = u.role_id
+               WHERE u.branch_id = b.id AND r.name IN ('Admin', 'Branch Admin', 'Super Admin')) AS adminEmails
+       FROM branches b
+       WHERE ${whereClause}
+       ORDER BY b.id ASC`
+    )
+    .all(...params);
+
+  res.json({
+    branches: rows.map((r) => ({ ...r, isActive: Boolean(r.isActive) })),
+  });
+});
+
+router.post('/branches', requireSuperAdmin, (req, res) => {
   const body = req.body ?? {};
   const name = String(body.name || '').trim();
   if (name.length < 2 || name.length > 80) {
@@ -513,6 +661,13 @@ router.post('/branches', (req, res) => {
     return;
   }
 
+  const leakageThreshold =
+    body.leakageThreshold !== undefined ? Number(body.leakageThreshold) : 75.0;
+  if (!Number.isFinite(leakageThreshold) || leakageThreshold < 10 || leakageThreshold > 100) {
+    res.status(400).json({ error: 'Leakage threshold must be between 10 and 100.' });
+    return;
+  }
+
   const db = getDb();
   if (db.prepare(`SELECT id FROM branches WHERE code = ?`).get(code)) {
     res.status(409).json({ error: `Branch code "${code}" already exists.` });
@@ -526,33 +681,257 @@ router.post('/branches', (req, res) => {
     return;
   }
 
-  let dbConnectionName = String(body.dbConnectionName || 'leaklock.db').trim();
-  if (!/^[a-zA-Z0-9_-]{2,48}\.(db|duckdb)$/.test(dbConnectionName)) {
-    dbConnectionName = 'leaklock.db';
-  }
-
   const info = db
     .prepare(
-      `INSERT INTO branches (name, code, server_admin_passcode_hash, server_admin_passcode_fp, db_connection_name)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO branches (name, code, server_admin_passcode_hash, server_admin_passcode_fp, is_active, leakage_threshold)
+       VALUES (?, ?, ?, ?, 1, ?)`
     )
-    .run(name, code, hashPassword(serverAdminPasscode), fp, dbConnectionName);
+    .run(name, code, hashPassword(serverAdminPasscode), fp, leakageThreshold);
+
+  const newBranchId = Number(info.lastInsertRowid);
+  const provisioned = provisionBranchStorage(db, newBranchId, code);
 
   appendAuditLog(db, {
     userId: req.auth.id,
     action: 'ADMIN_BRANCH_CREATED',
-    details: { outcome: 'Created', branchCode: code, ip: req.ip || 'unknown' },
+    details: {
+      outcome: 'Created',
+      branchId: newBranchId,
+      branchCode: code,
+      dbName: provisioned.dbName,
+      leakageThreshold,
+      ip: req.ip || 'unknown',
+    },
   });
 
   res.status(201).json({
     ok: true,
     branch: {
-      id: Number(info.lastInsertRowid),
+      id: newBranchId,
       name,
       code,
-      dbConnectionName,
+      dbConnectionName: provisioned.dbName,
+      dbUser: provisioned.dbUser,
+      isActive: true,
+      leakageThreshold,
       hasUniquePasscode: 1,
     },
+  });
+});
+
+router.put('/branches/:id', requireSuperAdmin, (req, res) => {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+
+  const db = getDb();
+  const branch = db
+    .prepare(
+      `SELECT id, name, code, COALESCE(is_active, 1) AS isActive, COALESCE(leakage_threshold, 75.0) AS leakageThreshold
+       FROM branches WHERE id = ? AND deleted_at IS NULL`
+    )
+    .get(branchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+
+  const body = req.body ?? {};
+  let nextName = branch.name;
+  if ('name' in body) {
+    const trimmed = String(body.name || '').trim();
+    if (trimmed.length < 2 || trimmed.length > 80) {
+      res.status(400).json({ error: 'Branch name must be 2-80 characters.' });
+      return;
+    }
+    nextName = trimmed;
+  }
+
+  let nextActive = Boolean(branch.isActive);
+  if ('isActive' in body) {
+    if (typeof body.isActive !== 'boolean') {
+      res.status(400).json({ error: 'isActive must be a boolean.' });
+      return;
+    }
+    if ((branch.id === 1 || branch.code === 'main') && !body.isActive) {
+      res.status(400).json({ error: 'Main Branch cannot be deactivated.' });
+      return;
+    }
+    if (branch.id === req.auth.branchId && !body.isActive) {
+      res.status(400).json({ error: 'Cannot deactivate your own active session branch.' });
+      return;
+    }
+    nextActive = body.isActive;
+  }
+
+  let nextThreshold = Number(branch.leakageThreshold);
+  if ('leakageThreshold' in body) {
+    const val = Number(body.leakageThreshold);
+    if (!Number.isFinite(val) || val < 10 || val > 100) {
+      res.status(400).json({ error: 'Leakage threshold must be between 10 and 100.' });
+      return;
+    }
+    nextThreshold = val;
+  }
+
+  db.prepare(
+    `UPDATE branches
+     SET name = ?, is_active = ?, leakage_threshold = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(nextName, nextActive ? 1 : 0, nextThreshold, branchId);
+
+  if (!nextActive) {
+    db.prepare(
+      `UPDATE user_sessions SET revoked_at = datetime('now')
+       WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE branch_id = ?)`
+    ).run(branchId);
+  }
+
+  let assignedAdminEmail = null;
+  if (typeof body.assignAdminEmail === 'string' && body.assignAdminEmail.trim()) {
+    const targetEmail = body.assignAdminEmail.trim().toLowerCase();
+    const targetUser = db.prepare(`SELECT id, email, branch_id FROM users WHERE LOWER(email) = ?`).get(targetEmail);
+    if (!targetUser) {
+      res.status(404).json({ error: `No user found with email "${targetEmail}".` });
+      return;
+    }
+    const branchAdminRole = db.prepare(`SELECT id FROM roles WHERE name = 'Branch Admin'`).get()
+      || db.prepare(`SELECT id FROM roles WHERE name = 'Admin'`).get();
+    db.prepare(`UPDATE users SET branch_id = ?, role_id = ?, is_active = 1, updated_at = datetime('now') WHERE id = ?`).run(
+      branchId,
+      branchAdminRole.id,
+      targetUser.id
+    );
+    assignedAdminEmail = targetUser.email;
+  }
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'ADMIN_BRANCH_UPDATED',
+    details: {
+      outcome: 'Updated',
+      branchId,
+      name: nextName,
+      isActive: nextActive,
+      leakageThreshold: nextThreshold,
+      assignedAdminEmail,
+      ip: req.ip || 'unknown',
+    },
+  });
+
+  res.json({
+    ok: true,
+    branch: {
+      id: branchId,
+      name: nextName,
+      code: branch.code,
+      isActive: nextActive,
+      leakageThreshold: nextThreshold,
+      assignedAdminEmail,
+    },
+  });
+});
+
+router.post('/branches/:id/block', requireSuperAdmin, (req, res) => {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code, COALESCE(is_active, 1) AS isActive FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  if (branch.id === 1 || branch.code === 'main') {
+    res.status(400).json({ error: 'Main Branch cannot be blocked.' });
+    return;
+  }
+  if (branch.id === req.auth.branchId) {
+    res.status(400).json({ error: 'Cannot block your own active session branch.' });
+    return;
+  }
+
+  let revokedSessions = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE branches SET is_active = 0, updated_at = datetime('now') WHERE id = ?`).run(branchId);
+    const rev = db
+      .prepare(
+        `UPDATE user_sessions SET revoked_at = datetime('now')
+         WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE branch_id = ?)`
+      )
+      .run(branchId);
+    revokedSessions = Number(rev.changes || 0);
+
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'ADMIN_BRANCH_BLOCKED',
+      details: {
+        outcome: 'Blocked',
+        branchId,
+        branchName: branch.name,
+        branchCode: branch.code,
+        revokedSessions,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : null,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({
+    ok: true,
+    branch: { id: branch.id, name: branch.name, code: branch.code, isActive: false },
+    revokedSessions,
+    message: `Branch "${branch.name}" (${branch.code}) blocked. All branch logins and active sessions are suspended.`,
+  });
+});
+
+router.post('/branches/:id/unblock', requireSuperAdmin, (req, res) => {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+
+  db.prepare(`UPDATE branches SET is_active = 1, updated_at = datetime('now') WHERE id = ?`).run(branchId);
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'ADMIN_BRANCH_UNBLOCKED',
+    details: {
+      outcome: 'Unblocked',
+      branchId,
+      branchName: branch.name,
+      branchCode: branch.code,
+      ip: req.ip || 'unknown',
+    },
+  });
+
+  res.json({
+    ok: true,
+    branch: { id: branch.id, name: branch.name, code: branch.code, isActive: true },
+    message: `Branch "${branch.name}" (${branch.code}) unblocked and reactivated.`,
   });
 });
 
@@ -563,12 +942,15 @@ function handleDeleteBranch(req, res) {
     return;
   }
 
-  const rawPasscode = String(req.body?.adminPasscode || req.body?.passcode || '').trim();
-  if (!rawPasscode) {
-    res.status(400).json({ error: 'Admin passcode verification is required to delete a branch.' });
+  const isMainAdmin = isSuperAdminAuth(req.auth);
+  if (!isMainAdmin) {
+    res.status(403).json({
+      error: 'Only a Main Branch Admin or Super Admin can delete admin branches.',
+    });
     return;
   }
 
+  const rawPasscode = String(req.body?.adminPasscode || req.body?.passcode || '').trim();
   const db = getDb();
   const branch = db
     .prepare(`SELECT id, name, code, server_admin_passcode_hash FROM branches WHERE id = ? AND deleted_at IS NULL`)
@@ -587,19 +969,31 @@ function handleDeleteBranch(req, res) {
     return;
   }
 
-  const isMainAdmin = req.auth.branchId === 1 || req.auth.branchCode === 'main';
-  const adminUser = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(req.auth.id);
-  const matchesOwnAdminLogin = Boolean(adminUser?.password_hash && verifyPassword(rawPasscode, adminUser.password_hash));
+  const adminUser = db.prepare(`SELECT password_hash, auth_provider FROM users WHERE id = ?`).get(req.auth.id);
+  const hasLocalPassword = Boolean(adminUser?.password_hash);
+  const mainServerCheck = verifyServerAdminPasscode(db, rawPasscode, 1);
+
+  if (!rawPasscode && (hasLocalPassword || mainServerCheck.configured)) {
+    res.status(400).json({ error: 'Main Admin passcode verification is required to delete a branch.' });
+    return;
+  }
+
+  const matchesOwnAdminLogin = Boolean(hasLocalPassword && verifyPassword(rawPasscode, adminUser.password_hash));
+  const matchesMainServerPasscode = Boolean(mainServerCheck.configured && mainServerCheck.valid);
   const matchesTargetBranchPasscode = Boolean(
     branch.server_admin_passcode_hash && verifyPassword(rawPasscode, branch.server_admin_passcode_hash)
   );
-  const globalCheck = !branch.server_admin_passcode_hash
-    ? verifyServerAdminPasscode(db, rawPasscode, branch.id)
-    : { configured: true, valid: matchesTargetBranchPasscode };
+  const matchesGoogleEmailConfirm = Boolean(
+    !hasLocalPassword &&
+      !mainServerCheck.configured &&
+      (req.body?.confirmDelete === true || rawPasscode.toLowerCase() === req.auth.email.toLowerCase())
+  );
 
-  const authorized = isMainAdmin
-    ? matchesOwnAdminLogin || (globalCheck.configured && globalCheck.valid)
-    : matchesTargetBranchPasscode;
+  const authorized =
+    matchesOwnAdminLogin ||
+    matchesMainServerPasscode ||
+    matchesTargetBranchPasscode ||
+    matchesGoogleEmailConfirm;
 
   if (!authorized) {
     appendAuditLog(db, {
@@ -612,10 +1006,9 @@ function handleDeleteBranch(req, res) {
         ip: req.ip || 'unknown',
       },
     });
-    res.status(isMainAdmin ? 401 : 403).json({
-      error: isMainAdmin
-        ? 'Invalid Admin passcode. Enter your Admin login passcode or the branch Server Admin Passcode.'
-        : 'Invalid branch Server Admin Passcode. Only a Main Branch Admin or an Admin with the target branch passcode can delete this branch.',
+    res.status(401).json({
+      error:
+        'Invalid passcode. Enter your Main Admin login passcode, Main Server Admin Passcode, or the target branch Server Admin Passcode.',
     });
     return;
   }
@@ -640,6 +1033,7 @@ function handleDeleteBranch(req, res) {
       `UPDATE branches
        SET deleted_at = datetime('now'),
            deleted_by = ?,
+           is_active = 0,
            code = ?,
            server_admin_passcode_hash = NULL,
            server_admin_passcode_fp = NULL,
@@ -664,6 +1058,8 @@ function handleDeleteBranch(req, res) {
     db.exec('ROLLBACK');
     throw err;
   }
+
+  closeBranchDataDb(branch.id);
 
   res.json({
     ok: true,
@@ -821,6 +1217,8 @@ router.get('/report', (req, res) => {
 
 router.get('/queries/history', (req, res) => {
   const db = getDb();
+  const branchId = resolveTargetBranchId(req, res, db);
+  if (!branchId) return;
   let search = String(req.query.search || '').trim();
   const encodedSearch = String(req.query.encodedSearch || '').trim();
   if (encodedSearch && encodedSearch.length <= 2048) {
@@ -839,7 +1237,7 @@ router.get('/queries/history', (req, res) => {
   const offset = (page - 1) * pageSize;
 
   const whereParts = ['u.branch_id = ?', 'q.deleted_at IS NULL'];
-  const params = [req.auth.branchId];
+  const params = [branchId];
 
   if (search) {
     whereParts.push('(q.query_text LIKE ? OR q.target_attribute LIKE ? OR u.email LIKE ? OR u.full_name LIKE ?)');
@@ -927,17 +1325,29 @@ router.get('/queries/:id', (req, res) => {
   }
 
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT q.id, q.user_id, u.email AS user_email, u.full_name AS user_name,
-              q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
-              q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
-              q.noisy_result_json, q.recommended_action, q.created_at
-       FROM queries q
-       INNER JOIN users u ON u.id = q.user_id
-       WHERE q.id = ? AND u.branch_id = ? AND q.deleted_at IS NULL`
-    )
-    .get(queryId, req.auth.branchId);
+  const row = isSuperAdminAuth(req.auth)
+    ? db
+        .prepare(
+          `SELECT q.id, q.user_id, u.email AS user_email, u.full_name AS user_name,
+                  q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
+                  q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
+                  q.noisy_result_json, q.recommended_action, q.created_at
+           FROM queries q
+           INNER JOIN users u ON u.id = q.user_id
+           WHERE q.id = ? AND q.deleted_at IS NULL`
+        )
+        .get(queryId)
+    : db
+        .prepare(
+          `SELECT q.id, q.user_id, u.email AS user_email, u.full_name AS user_name,
+                  q.dataset_name, q.query_text, q.operation_type, q.target_attribute, q.filter_predicate,
+                  q.status, q.block_reason, q.similarity_score, q.risk_score, q.risk_level, q.epsilon_cost,
+                  q.noisy_result_json, q.recommended_action, q.created_at
+           FROM queries q
+           INNER JOIN users u ON u.id = q.user_id
+           WHERE q.id = ? AND u.branch_id = ? AND q.deleted_at IS NULL`
+        )
+        .get(queryId, req.auth.branchId);
 
   if (!row) {
     res.status(404).json({ error: 'Query not found in your branch.' });
@@ -993,14 +1403,22 @@ function handleDeleteSingleQuery(req, res) {
   }
 
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT q.id, q.user_id, q.status
-       FROM queries q
-       INNER JOIN users u ON u.id = q.user_id
-       WHERE q.id = ? AND u.branch_id = ? AND q.deleted_at IS NULL`
-    )
-    .get(queryId, req.auth.branchId);
+  const row = isSuperAdminAuth(req.auth)
+    ? db
+        .prepare(
+          `SELECT q.id, q.user_id, q.status
+           FROM queries q
+           WHERE q.id = ? AND q.deleted_at IS NULL`
+        )
+        .get(queryId)
+    : db
+        .prepare(
+          `SELECT q.id, q.user_id, q.status
+           FROM queries q
+           INNER JOIN users u ON u.id = q.user_id
+           WHERE q.id = ? AND u.branch_id = ? AND q.deleted_at IS NULL`
+        )
+        .get(queryId, req.auth.branchId);
 
   if (!row) {
     res.status(404).json({ error: 'Query history record not found in your branch.' });
@@ -1057,14 +1475,22 @@ router.post('/queries/delete-batch', (req, res) => {
 
   const db = getDb();
   const placeholders = normalizedIds.map(() => '?').join(', ');
-  const existing = db
-    .prepare(
-      `SELECT q.id
-       FROM queries q
-       INNER JOIN users u ON u.id = q.user_id
-       WHERE q.id IN (${placeholders}) AND u.branch_id = ? AND q.deleted_at IS NULL`
-    )
-    .all(...normalizedIds, req.auth.branchId);
+  const existing = isSuperAdminAuth(req.auth)
+    ? db
+        .prepare(
+          `SELECT q.id
+           FROM queries q
+           WHERE q.id IN (${placeholders}) AND q.deleted_at IS NULL`
+        )
+        .all(...normalizedIds)
+    : db
+        .prepare(
+          `SELECT q.id
+           FROM queries q
+           INNER JOIN users u ON u.id = q.user_id
+           WHERE q.id IN (${placeholders}) AND u.branch_id = ? AND q.deleted_at IS NULL`
+        )
+        .all(...normalizedIds, req.auth.branchId);
 
   if (existing.length === 0) {
     res.status(404).json({ error: 'No matching active query history records found in your branch.' });

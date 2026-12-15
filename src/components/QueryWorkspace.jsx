@@ -8,12 +8,15 @@ export function QueryWorkspace({
   onQueryExecuted,
 }) {
   const [schema, setSchema] = useState(null);
+  const [selectedDataset, setSelectedDataset] = useState('employees');
   const [operation, setOperation] = useState('AVG');
   const [attribute, setAttribute] = useState('salary');
   const [department, setDepartment] = useState('');
   const [gender, setGender] = useState('');
   const [roleLevel, setRoleLevel] = useState('');
   const [ageBracket, setAgeBracket] = useState('');
+  const [customFilterCol, setCustomFilterCol] = useState('');
+  const [customFilterVal, setCustomFilterVal] = useState('');
 
   const [queryText, setQueryText] = useState(
     "SELECT AVG(salary) FROM employees WHERE department = 'Department A'"
@@ -29,25 +32,34 @@ export function QueryWorkspace({
       .catch(() => {});
   }, []);
 
+  const currentDatasetInfo = (schema?.datasets || []).find((d) => d.tableName === selectedDataset);
+
   function buildSqlFromControls(
     nextOp = operation,
     nextAttr = attribute,
     nextDept = department,
     nextGender = gender,
     nextRole = roleLevel,
-    nextAge = ageBracket
+    nextAge = ageBracket,
+    nextDataset = selectedDataset,
+    nextCustomCol = customFilterCol,
+    nextCustomVal = customFilterVal
   ) {
-    const col = nextOp === 'COUNT' ? '*' : nextAttr === '*' ? 'salary' : nextAttr;
+    const col = nextOp === 'COUNT' ? '*' : nextAttr;
     const clauses = [];
-    if (nextDept) clauses.push(`department = '${nextDept}'`);
-    if (nextGender) clauses.push(`gender = '${nextGender}'`);
-    if (nextRole) clauses.push(`role_level = '${nextRole}'`);
-    if (nextAge) clauses.push(`age_bracket = '${nextAge}'`);
+    if (nextDataset === 'employees') {
+      if (nextDept) clauses.push(`department = '${nextDept}'`);
+      if (nextGender) clauses.push(`gender = '${nextGender}'`);
+      if (nextRole) clauses.push(`role_level = '${nextRole}'`);
+      if (nextAge) clauses.push(`age_bracket = '${nextAge}'`);
+    } else if (nextCustomCol && nextCustomVal.trim()) {
+      clauses.push(`${nextCustomCol} = '${nextCustomVal.trim().replace(/'/g, '')}'`);
+    }
 
     const sql =
       clauses.length > 0
-        ? `SELECT ${nextOp}(${col}) FROM employees WHERE ${clauses.join(' AND ')}`
-        : `SELECT ${nextOp}(${col}) FROM employees`;
+        ? `SELECT ${nextOp}(${col}) FROM ${nextDataset} WHERE ${clauses.join(' AND ')}`
+        : `SELECT ${nextOp}(${col}) FROM ${nextDataset}`;
     setQueryText(sql);
   }
 
@@ -92,13 +104,44 @@ export function QueryWorkspace({
                   Visual Query Builder
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Construct approved single-aggregate SELECT queries over <code className="font-mono">employees</code>
+                  Construct approved single-aggregate SELECT queries over{' '}
+                  <code className="font-mono">{selectedDataset}</code>
                 </p>
               </div>
               <span className="font-mono text-xs text-slate-500 tabular-nums">
                 Budget: {remainingEpsilon.toFixed(2)} / {totalEpsilon.toFixed(1)} ε
               </span>
             </div>
+
+            {schema?.datasets && schema.datasets.length > 0 && (
+              <div className="mb-3">
+                <label className="block text-xs font-medium text-slate-700 mb-1">Branch Dataset Table</label>
+                <select
+                  value={selectedDataset}
+                  onChange={(e) => {
+                    const nextDs = e.target.value;
+                    setSelectedDataset(nextDs);
+                    const dsMeta = schema.datasets.find((d) => d.tableName === nextDs);
+                    const firstNum = dsMeta?.numericCols?.[0];
+                    const nextOp = firstNum ? operation : 'COUNT';
+                    const nextAttr = nextOp === 'COUNT' ? '*' : firstNum || '*';
+                    const firstFilter = dsMeta?.filterCols?.[0] || '';
+                    setOperation(nextOp);
+                    setAttribute(nextAttr);
+                    setCustomFilterCol(firstFilter);
+                    setCustomFilterVal('');
+                    buildSqlFromControls(nextOp, nextAttr, department, gender, roleLevel, ageBracket, nextDs, firstFilter, '');
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                >
+                  {schema.datasets.map((ds) => (
+                    <option key={ds.tableName} value={ds.tableName}>
+                      {ds.displayName} ({ds.tableName})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
@@ -108,7 +151,8 @@ export function QueryWorkspace({
                   onChange={(e) => {
                     const nextOp = e.target.value;
                     setOperation(nextOp);
-                    const nextAttr = nextOp === 'COUNT' ? '*' : attribute === '*' ? 'salary' : attribute;
+                    const fallbackAttr = currentDatasetInfo?.numericCols?.[0] || 'salary';
+                    const nextAttr = nextOp === 'COUNT' ? '*' : attribute === '*' ? fallbackAttr : attribute;
                     setAttribute(nextAttr);
                     buildSqlFromControls(nextOp, nextAttr);
                   }}
@@ -135,102 +179,149 @@ export function QueryWorkspace({
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 disabled:bg-slate-50 focus:border-blue-500 focus:outline-none"
                 >
                   {operation === 'COUNT' && <option value="*">* (Record Count)</option>}
-                  {(
-                    schema?.attributes || [
-                      { name: 'salary', label: 'Annual Salary (INR)' },
-                      { name: 'bonus', label: 'Annual Bonus (INR)' },
-                      { name: 'performance_score', label: 'Performance Rating' },
-                      { name: 'tenure_years', label: 'Tenure' },
-                    ]
-                  ).map((attr) => (
-                    <option key={attr.name} value={attr.name}>
-                      {attr.label}
-                    </option>
-                  ))}
+                  {selectedDataset === 'employees'
+                    ? (
+                        schema?.attributes || [
+                          { name: 'salary', label: 'Annual Salary (INR)' },
+                          { name: 'bonus', label: 'Annual Bonus (INR)' },
+                          { name: 'performance_score', label: 'Performance Rating' },
+                          { name: 'tenure_years', label: 'Tenure' },
+                        ]
+                      ).map((attr) => (
+                        <option key={attr.name} value={attr.name}>
+                          {attr.label}
+                        </option>
+                      ))
+                    : (currentDatasetInfo?.numericCols || []).map((col) => (
+                        <option key={col} value={col}>
+                          {col}
+                        </option>
+                      ))}
                 </select>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Department Filter</label>
-                <select
-                  value={department}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setDepartment(v);
-                    buildSqlFromControls(operation, attribute, v);
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="">All Departments</option>
-                  {(schema?.filters.department || ['Department A', 'Department B', 'Department C', 'Department D']).map(
-                    (d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    )
-                  )}
-                </select>
-              </div>
+              {selectedDataset === 'employees' ? (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Department Filter</label>
+                    <select
+                      value={department}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setDepartment(v);
+                        buildSqlFromControls(operation, attribute, v);
+                      }}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">All Departments</option>
+                      {(schema?.filters.department || ['Department A', 'Department B', 'Department C', 'Department D']).map(
+                        (d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Gender Filter</label>
-                <select
-                  value={gender}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setGender(v);
-                    buildSqlFromControls(operation, attribute, department, v);
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="">All Genders</option>
-                  {(schema?.filters.gender || ['Female', 'Male']).map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Gender Filter</label>
+                    <select
+                      value={gender}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setGender(v);
+                        buildSqlFromControls(operation, attribute, department, v);
+                      }}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">All Genders</option>
+                      {(schema?.filters.gender || ['Female', 'Male']).map((g) => (
+                        <option key={g} value={g}>
+                          {g}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Role Level</label>
-                <select
-                  value={roleLevel}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setRoleLevel(v);
-                    buildSqlFromControls(operation, attribute, department, gender, v);
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="">All Levels</option>
-                  {(schema?.filters.role_level || ['Associate', 'Senior', 'Manager', 'Director']).map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Role Level</label>
+                    <select
+                      value={roleLevel}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setRoleLevel(v);
+                        buildSqlFromControls(operation, attribute, department, gender, v);
+                      }}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">All Levels</option>
+                      {(schema?.filters.role_level || ['Associate', 'Senior', 'Manager', 'Director']).map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Age Bracket</label>
-                <select
-                  value={ageBracket}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setAgeBracket(v);
-                    buildSqlFromControls(operation, attribute, department, gender, roleLevel, v);
-                  }}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="">All Ages</option>
-                  {(schema?.filters.age_bracket || ['25-34', '35-44', '45-54', '55+']).map((a) => (
-                    <option key={a} value={a}>
-                      {a}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Age Bracket</label>
+                    <select
+                      value={ageBracket}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setAgeBracket(v);
+                        buildSqlFromControls(operation, attribute, department, gender, roleLevel, v);
+                      }}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">All Ages</option>
+                      {(schema?.filters.age_bracket || ['25-34', '35-44', '45-54', '55+']).map((a) => (
+                        <option key={a} value={a}>
+                          {a}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Filter Column</label>
+                    <select
+                      value={customFilterCol}
+                      onChange={(e) => {
+                        const col = e.target.value;
+                        setCustomFilterCol(col);
+                        buildSqlFromControls(operation, attribute, department, gender, roleLevel, ageBracket, selectedDataset, col, customFilterVal);
+                      }}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">No WHERE Filter</option>
+                      {(currentDatasetInfo?.filterCols || []).map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Filter Value</label>
+                    <input
+                      type="text"
+                      value={customFilterVal}
+                      disabled={!customFilterCol}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCustomFilterVal(val);
+                        buildSqlFromControls(operation, attribute, department, gender, roleLevel, ageBracket, selectedDataset, customFilterCol, val);
+                      }}
+                      placeholder="Exact match value"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 disabled:bg-slate-50 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                </>
+              )}
             </div>
 
             {schema?.presets && schema.presets.length > 0 && (

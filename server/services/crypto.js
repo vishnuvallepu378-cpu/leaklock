@@ -91,3 +91,37 @@ export function decryptAuditPayload(envelope) {
   }
   return null;
 }
+
+let ephemeralCredentialKey = null;
+
+function getCredentialKey() {
+  const configured = (process.env.FERNET_KEY || process.env.DB_CREDENTIAL_KEY || process.env.AUDIT_ENCRYPTION_KEY || '').trim();
+  if (configured) {
+    return crypto.createHash('sha256').update(configured, 'utf8').digest();
+  }
+  if (!ephemeralCredentialKey) {
+    ephemeralCredentialKey = crypto.randomBytes(32);
+  }
+  return ephemeralCredentialKey;
+}
+
+export function encryptBranchCredential(secretText) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getCredentialKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(String(secretText || ''), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `fernetgcm$${iv.toString('hex')}$${tag.toString('hex')}$${encrypted.toString('hex')}`;
+}
+
+export function decryptBranchCredential(envelope) {
+  if (!envelope || typeof envelope !== 'string') return null;
+  const parts = envelope.split('$');
+  if (parts[0] !== 'fernetgcm' || parts.length !== 4) return null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getCredentialKey(), Buffer.from(parts[1], 'hex'));
+    decipher.setAuthTag(Buffer.from(parts[2], 'hex'));
+    return Buffer.concat([decipher.update(Buffer.from(parts[3], 'hex')), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}

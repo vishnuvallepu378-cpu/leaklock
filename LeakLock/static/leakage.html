@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeakLock — Leakage Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">LeakLock Monitor</div>
+      <a class="nav-link" href="/static/admin.html">Super Admin</a>
+      <a class="nav-link" href="/static/branch.html">Branch Overview</a>
+      <a class="nav-link" href="/static/database.html">Database Manager</a>
+      <a class="nav-link" href="/static/query.html">Query Analyzer</a>
+      <a class="nav-link active" href="/static/leakage.html">Leakage Monitor</a>
+      <button id="logoutBtn" class="secondary" style="margin-top:auto;">Sign Out</button>
+    </aside>
+    <main class="main">
+      <div class="header">
+        <h1>Cumulative Leakage Monitoring &amp; Alerts</h1>
+      </div>
+      <div class="grid" id="leakGrid"></div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Leakage Alerts</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Type</th><th>Severity</th><th>Description</th><th>Timestamp</th></tr></thead>
+          <tbody id="alertRows"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <script type="module">
+    import { apiRequest, createCell, requireSession, signOut } from '/static/app.js';
+    document.getElementById('logoutBtn').addEventListener('click', signOut);
+    if (await requireSession()) {
+      const [sum, al] = await Promise.all([apiRequest('/leakage/summary'), apiRequest('/leakage/alerts')]);
+      const grid = document.getElementById('leakGrid');
+      for (const [label, val] of [
+        ['Total Queries', sum.total_queries],
+        ['Blocked Queries', sum.blocked_queries],
+        ['Repeated High-Sim Queries', sum.repeated_query_count],
+        ['Mean Exposure Score', `${sum.mean_exposure_score} / ${sum.leakage_threshold}`],
+        ['Remaining Epsilon', `${sum.privacy_budget.remaining_epsilon} ε`],
+      ]) {
+        const c = document.createElement('div');
+        c.className = 'card';
+        c.innerHTML = `<p class="kpi-label"></p><p class="kpi-val"></p>`;
+        c.querySelector('.kpi-label').textContent = label;
+        c.querySelector('.kpi-val').textContent = val;
+        grid.appendChild(c);
+      }
+      const tbody = document.getElementById('alertRows');
+      for (const a of al.alerts) {
+        const tr = document.createElement('tr');
+        tr.append(createCell(a.id), createCell(a.alert_type), createCell(a.severity), createCell(a.description), createCell(a.created_at));
+        tbody.appendChild(tr);
+      }
+    }
+  </script>
+</body>
+</html>

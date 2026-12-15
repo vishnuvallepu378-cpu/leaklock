@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeakLock — Super Admin Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">LeakLock Admin</div>
+      <a class="nav-link active" href="/static/admin.html">Super Admin</a>
+      <a class="nav-link" href="/static/branch.html">Branch Overview</a>
+      <a class="nav-link" href="/static/database.html">Database Manager</a>
+      <a class="nav-link" href="/static/query.html">Query Analyzer</a>
+      <a class="nav-link" href="/static/leakage.html">Leakage Monitor</a>
+      <button id="logoutBtn" class="secondary" style="margin-top:auto;">Sign Out</button>
+    </aside>
+    <main class="main">
+      <div class="header">
+        <h1>Super Admin Multi-Branch Console</h1>
+        <span id="userLabel" style="font-size:12px; color:#64748B;"></span>
+      </div>
+      <div class="grid" id="kpiGrid"></div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Create Isolated Branch</h2>
+        <form id="branchForm" class="row">
+          <input id="bName" required placeholder="Branch Name" style="flex:1; min-width:160px;" />
+          <input id="bCode" required placeholder="branch-code" style="flex:1; min-width:140px;" />
+          <input id="bThreshold" type="number" value="75" min="10" max="100" style="width:110px;" />
+          <button type="submit">Create Branch</button>
+        </form>
+        <div id="branchMsg"></div>
+      </div>
+      <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Provisioned Branches</h2>
+        <table>
+          <thead>
+            <tr><th>ID</th><th>Name</th><th>Code</th><th>Admins</th><th>Database</th><th>Status</th><th>Queries / Blocked</th><th>Action</th></tr>
+          </thead>
+          <tbody id="branchRows"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <script type="module">
+    import { apiRequest, createCell, requireSession, setSelectedBranchId, signOut } from '/static/app.js';
+    document.getElementById('logoutBtn').addEventListener('click', signOut);
+    const me = await requireSession();
+    if (me) {
+      document.getElementById('userLabel').textContent = `${me.full_name} (${me.role})`;
+      async function loadData() {
+        const [ov, br] = await Promise.all([apiRequest('/admin/overview'), apiRequest('/admin/branches')]);
+        const grid = document.getElementById('kpiGrid');
+        grid.innerHTML = '';
+        for (const [label, val] of [
+          ['Total Branches', ov.total_branches],
+          ['Active / Inactive', `${ov.active_branches} / ${ov.inactive_branches}`],
+          ['Isolated Databases', ov.total_databases],
+          ['Registered Users', ov.total_users],
+          ['Total / Blocked Queries', `${ov.total_queries} / ${ov.blocked_queries}`],
+          ['Leakage Incidents', ov.detected_leakage_incidents],
+        ]) {
+          const c = document.createElement('div');
+          c.className = 'card';
+          c.innerHTML = `<p class="kpi-label"></p><p class="kpi-val"></p>`;
+          c.querySelector('.kpi-label').textContent = label;
+          c.querySelector('.kpi-val').textContent = val;
+          grid.appendChild(c);
+        }
+        const tbody = document.getElementById('branchRows');
+        tbody.innerHTML = '';
+        for (const b of br.branches) {
+          const tr = document.createElement('tr');
+          const admins = Array.isArray(b.branch_admins) && b.branch_admins.length ? b.branch_admins.join(', ') : 'None';
+          tr.append(
+            createCell(b.id),
+            createCell(b.name),
+            createCell(b.branch_code),
+            createCell(admins),
+            createCell(b.db_name),
+            createCell(b.is_active ? 'Active' : 'Blocked'),
+            createCell(`${b.total_queries} / ${b.blocked_queries}`)
+          );
+          const actTd = document.createElement('td');
+          const accessBtn = document.createElement('button');
+          accessBtn.className = 'secondary';
+          accessBtn.style.marginRight = '6px';
+          accessBtn.textContent = 'Access';
+          accessBtn.onclick = () => {
+            setSelectedBranchId(b.id);
+            window.location.href = '/static/branch.html';
+          };
+          actTd.appendChild(accessBtn);
+
+          if (b.id !== 1 && b.branch_code !== 'main' && b.id !== me.branch_id) {
+            const blkBtn = document.createElement('button');
+            blkBtn.className = 'secondary';
+            blkBtn.style.marginRight = '6px';
+            blkBtn.textContent = b.is_active ? 'Block' : 'Unblock';
+            blkBtn.onclick = async () => {
+              await apiRequest(`/admin/branches/${b.id}/${b.is_active ? 'block' : 'unblock'}`, { method: 'POST' });
+              await loadData();
+            };
+            actTd.appendChild(blkBtn);
+
+            const btn = document.createElement('button');
+            btn.className = 'danger';
+            btn.textContent = 'Delete';
+            btn.onclick = async () => {
+              await apiRequest(`/admin/branches/${b.id}`, { method: 'DELETE' });
+              await loadData();
+            };
+            actTd.appendChild(btn);
+          }
+          tr.appendChild(actTd);
+          tbody.appendChild(tr);
+        }
+      }
+      document.getElementById('branchForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        await apiRequest('/admin/branches', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: document.getElementById('bName').value,
+            branch_code: document.getElementById('bCode').value,
+            leakage_threshold: Number(document.getElementById('bThreshold').value || 75),
+          }),
+        });
+        await loadData();
+      });
+      await loadData();
+    }
+  </script>
+</body>
+</html>

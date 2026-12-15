@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LeakLock — Query Analyzer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">LeakLock Query</div>
+      <a class="nav-link" href="/static/admin.html">Super Admin</a>
+      <a class="nav-link" href="/static/branch.html">Branch Overview</a>
+      <a class="nav-link" href="/static/database.html">Database Manager</a>
+      <a class="nav-link active" href="/static/query.html">Query Analyzer</a>
+      <a class="nav-link" href="/static/leakage.html">Leakage Monitor</a>
+      <button id="logoutBtn" class="secondary" style="margin-top:auto;">Sign Out</button>
+    </aside>
+    <main class="main">
+      <div class="header">
+        <h1>Privacy-Preserving Query Analyzer</h1>
+      </div>
+      <div class="card">
+        <form id="queryForm">
+          <label style="font-size:12px; font-weight:600;">Aggregate SQL Query</label>
+          <textarea id="sqlInput" rows="3" required>SELECT AVG(amount) FROM claims_data</textarea>
+          <label style="font-size:12px; font-weight:600;">Epsilon Cost (0.1 - 2.0)</label>
+          <input id="epsInput" type="number" min="0.1" max="2.0" step="0.1" value="0.5" />
+          <button type="submit">Execute DP Query</button>
+        </form>
+        <pre id="resultBox" style="margin-top:12px; background:#0B1528; color:#E2E8F0; padding:12px; border-radius:8px; font-size:12px; overflow:auto;"></pre>
+      </div>
+    </main>
+  </div>
+  <script type="module">
+    import { apiRequest, requireSession, signOut } from '/static/app.js';
+    document.getElementById('logoutBtn').addEventListener('click', signOut);
+    if (await requireSession()) {
+      document.getElementById('queryForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const box = document.getElementById('resultBox');
+        try {
+          const res = await apiRequest('/queries/execute', {
+            method: 'POST',
+            body: JSON.stringify({
+              query_text: document.getElementById('sqlInput').value,
+              epsilon_cost: Number(document.getElementById('epsInput').value || 0.5),
+            }),
+          });
+          box.textContent = JSON.stringify(res, null, 2);
+        } catch (err) {
+          box.textContent = err.message;
+        }
+      });
+    }
+  </script>
+</body>
+</html>

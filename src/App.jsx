@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, X } from 'lucide-react';
-import { apiFetch, setAuthToken } from './api/client.js';
+import { apiFetch, isAdminRole, isSuperAdminUser, setAuthToken, setTargetBranchId } from './api/client.js';
 import { AuthViews } from './components/AuthViews.jsx';
 import { Sidebar } from './components/Sidebar.jsx';
 import { TopBar } from './components/TopBar.jsx';
 import { UserDashboard } from './components/UserDashboard.jsx';
 import { QueryWorkspace } from './components/QueryWorkspace.jsx';
+import { DatabaseManagerView } from './components/DatabaseManagerView.jsx';
 import { QueryHistory } from './components/QueryHistory.jsx';
 import { PrivacyBudgetView } from './components/PrivacyBudgetView.jsx';
 import { AlertsView } from './components/AlertsView.jsx';
@@ -17,9 +18,25 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const [branches, setBranches] = useState([]);
+  const [activeBranchId, setActiveBranchId] = useState(null);
   const [summary, setSummary] = useState(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [verificationNotice, setVerificationNotice] = useState(null);
+
+  const loadBranches = useCallback(async (currentUser) => {
+    const targetUser = currentUser || user;
+    if (!targetUser || !isSuperAdminUser(targetUser)) {
+      setBranches([]);
+      return;
+    }
+    try {
+      const res = await apiFetch('/api/admin/branches');
+      setBranches(res.branches || []);
+    } catch {
+      // ignore branch list errors on non-super contexts
+    }
+  }, [user]);
 
   const loadSummary = useCallback(async () => {
     setSummaryLoading(true);
@@ -36,11 +53,21 @@ export default function App() {
   useEffect(() => {
     if (user) {
       void loadSummary();
+      void loadBranches(user);
     }
-  }, [user, loadSummary]);
+  }, [user, loadSummary, loadBranches]);
+
+  const handleSelectBranch = useCallback((branchId) => {
+    const num = Number(branchId);
+    if (!Number.isInteger(num) || num <= 0) return;
+    setTargetBranchId(num);
+    setActiveBranchId(num);
+  }, []);
 
   const handleAuthenticated = useCallback((nextUser, token, notice) => {
     setAuthToken(token);
+    setTargetBranchId(nextUser.branchId);
+    setActiveBranchId(nextUser.branchId);
     setUser(nextUser);
     setActiveTab('dashboard');
     setVerificationNotice(notice || null);
@@ -53,6 +80,9 @@ export default function App() {
       // Clear local session regardless
     }
     setAuthToken(null);
+    setTargetBranchId(null);
+    setActiveBranchId(null);
+    setBranches([]);
     setUser(null);
     setSummary(null);
     setVerificationNotice(null);
@@ -80,6 +110,10 @@ export default function App() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar
+          user={user}
+          branches={branches}
+          activeBranchId={activeBranchId ?? user.branchId}
+          onSelectBranch={handleSelectBranch}
           activeTab={activeTab}
           remainingEpsilon={remainingEpsilon}
           totalEpsilon={totalEpsilon}
@@ -116,9 +150,17 @@ export default function App() {
 
           {activeTab === 'query' && (
             <QueryWorkspace
+              key={`query-branch-${activeBranchId ?? user.branchId}`}
               remainingEpsilon={remainingEpsilon}
               totalEpsilon={totalEpsilon}
               onQueryExecuted={loadSummary}
+            />
+          )}
+
+          {activeTab === 'database' && (
+            <DatabaseManagerView
+              key={`db-branch-${activeBranchId ?? user.branchId}`}
+              user={user}
             />
           )}
 
@@ -138,9 +180,12 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'admin' && user.role === 'Admin' && (
+          {activeTab === 'admin' && isAdminRole(user.role) && (
             <AdminDashboard
               currentUser={user}
+              activeBranchId={activeBranchId ?? user.branchId}
+              onSelectBranch={handleSelectBranch}
+              onBranchesChanged={() => loadBranches(user)}
               onBudgetChanged={loadSummary}
               onOpenFullHistory={() => setActiveTab('history')}
             />

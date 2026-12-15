@@ -1,9 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { encryptBranchCredential } from './services/crypto.js';
 
 let activeDb = null;
 let activeDbPath = resolveDefaultDbPath();
+const branchDbPool = new Map();
 
 function resolveDefaultDbPath() {
   const configured = (process.env.LEAKLOCK_DB_PATH || '').trim();
@@ -204,6 +207,21 @@ function initSchema(db) {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS branch_datasets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER NOT NULL,
+      table_name TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      row_count INTEGER NOT NULL DEFAULT 0,
+      columns_json TEXT NOT NULL DEFAULT '[]',
+      uploaded_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(branch_id, table_name),
+      FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE,
+      FOREIGN KEY (uploaded_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_branch_datasets_branch ON branch_datasets(branch_id);
+
     CREATE TABLE IF NOT EXISTS passcode_reset_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL,
@@ -249,11 +267,26 @@ function initSchema(db) {
   if (!branchCols.has('deleted_by')) {
     db.exec(`ALTER TABLE branches ADD COLUMN deleted_by INTEGER REFERENCES users(id) ON DELETE SET NULL`);
   }
+  if (!branchCols.has('is_active')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!branchCols.has('leakage_threshold')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN leakage_threshold REAL NOT NULL DEFAULT 75.0`);
+  }
+  if (!branchCols.has('db_user')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN db_user TEXT`);
+  }
+  if (!branchCols.has('db_credentials_enc')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN db_credentials_enc TEXT`);
+  }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_branches_deleted_at ON branches(deleted_at)`);
 }
 
 function seedReferenceData(db) {
-  db.prepare(`INSERT OR IGNORE INTO branches (id, name, code) VALUES (1, 'Main Branch', 'main')`).run();
+  db.prepare(
+    `INSERT OR IGNORE INTO branches (id, name, code, db_connection_name, db_user, is_active, leakage_threshold)
+     VALUES (1, 'Main Branch', 'main', 'leaklock_branch_1.db', 'll_branch_1_ro', 1, 75.0)`
+  ).run();
   db.prepare(`INSERT OR IGNORE INTO roles (name, description) VALUES (?, ?)`).run(
     'Admin',
     'System administrator managing users, privacy policies, and tamper-evident audit logs.'
@@ -261,6 +294,18 @@ function seedReferenceData(db) {
   db.prepare(`INSERT OR IGNORE INTO roles (name, description) VALUES (?, ?)`).run(
     'User',
     'Authorized analyst executing privacy-preserving aggregate queries within an epsilon budget.'
+  );
+  db.prepare(`INSERT OR IGNORE INTO roles (name, description) VALUES (?, ?)`).run(
+    'Super Admin',
+    'Central administrator overseeing all branches, isolated databases, and global leakage telemetry.'
+  );
+  db.prepare(`INSERT OR IGNORE INTO roles (name, description) VALUES (?, ?)`).run(
+    'Branch Admin',
+    'Branch administrator managing local datasets, analyst budgets, and branch query monitoring.'
+  );
+  db.prepare(`INSERT OR IGNORE INTO roles (name, description) VALUES (?, ?)`).run(
+    'Branch User',
+    'Authorized branch analyst executing privacy-preserving queries within branch policies.'
   );
 
   const empCount = db.prepare(`SELECT COUNT(*) AS cnt FROM protected_employees`).get();
@@ -464,3 +509,102 @@ export function switchSqliteDbFile(rawName, currentUserId) {
 
   return getActiveDbStatus();
 }
+
+function seedBranchEmployees(branchDb) {
+  branchDb.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS employees (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      department TEXT NOT NULL,
+      gender TEXT NOT NULL,
+      role_level TEXT NOT NULL,
+      age_bracket TEXT NOT NULL,
+      tenure_years INTEGER NOT NULL,
+      salary REAL NOT NULL,
+      bonus REAL NOT NULL,
+      performance_score REAL NOT NULL
+    );
+  `);
+  const cnt = branchDb.prepare(`SELECT COUNT(*) AS cnt FROM employees`).get().cnt;
+  if (cnt === 0) {
+    const masterDb = getDb();
+    const rows = masterDb
+      .prepare(
+        `SELECT department, gender, role_level, age_bracket, tenure_years, salary, bonus, performance_score
+         FROM protected_employees ORDER BY id ASC`
+      )
+      .all();
+    const insert = branchDb.prepare(
+      `INSERT INTO employees (department, gender, role_level, age_bracket, tenure_years, salary, bonus, performance_score)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    branchDb.exec('BEGIN');
+    try {
+      for (const r of rows) {
+        insert.run(r.department, r.gender, r.role_level, r.age_bracket, r.tenure_years, r.salary, r.bonus, r.performance_score);
+      }
+      branchDb.exec('COMMIT');
+    } catch (err) {
+      branchDb.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+export function getBranchDbPath(branchId) {
+  if (activeDbPath === ':memory:') {
+    return ':memory:';
+  }
+  const baseDir = path.resolve(path.dirname(activeDbPath), 'branches');
+  fs.mkdirSync(baseDir, { recursive: true });
+  const target = path.resolve(baseDir, `leaklock_branch_${Number(branchId)}.db`);
+  if (!target.startsWith(baseDir + path.sep)) {
+    throw new Error('Invalid branch database path.');
+  }
+  return target;
+}
+
+export function getBranchDataDb(branchId) {
+  const numericId = Number(branchId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error('Invalid branch identifier.');
+  }
+  if (branchDbPool.has(numericId)) {
+    return branchDbPool.get(numericId);
+  }
+  const dbPath = getBranchDbPath(numericId);
+  const bDb = new DatabaseSync(dbPath);
+  seedBranchEmployees(bDb);
+  branchDbPool.set(numericId, bDb);
+  return bDb;
+}
+
+export function provisionBranchStorage(masterDb, branchId, _branchCode) {
+  const dbName = `leaklock_branch_${Number(branchId)}.db`;
+  const dbUser = `ll_branch_${Number(branchId)}_ro`;
+  const encryptedCreds = encryptBranchCredential(
+    JSON.stringify({ dbUser, dbPass: crypto.randomBytes(24).toString('hex'), database: dbName })
+  );
+  masterDb
+    .prepare(
+      `UPDATE branches SET db_connection_name = ?, db_user = ?, db_credentials_enc = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    )
+    .run(dbName, dbUser, encryptedCreds, branchId);
+  getBranchDataDb(branchId);
+  return { dbName, dbUser };
+}
+
+export function closeBranchDataDb(branchId) {
+  const numericId = Number(branchId);
+  const conn = branchDbPool.get(numericId);
+  if (conn) {
+    try {
+      conn.close();
+    } catch {
+      // ignore close errors
+    }
+    branchDbPool.delete(numericId);
+  }
+}
+

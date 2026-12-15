@@ -11,10 +11,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiFetch, formatDpValue, toBase64Utf8 } from '../api/client.js';
+import { apiFetch, formatDpValue, isAdminRole, toBase64Utf8 } from '../api/client.js';
 
 export function QueryHistory({ user, onDataChanged }) {
-  const isAdmin = user.role === 'Admin';
+  const isAdmin = isAdminRole(user.role);
   const [scope, setScope] = useState('mine');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');

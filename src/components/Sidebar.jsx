@@ -3,6 +3,7 @@ import {
   Bell,
   Database,
   Gauge,
+  HardDrive,
   History,
   Lock,
   LogOut,
@@ -10,6 +11,7 @@ import {
   UserCircle,
   X,
 } from 'lucide-react';
+import { isAdminRole } from '../api/client.js';
 import emblemImg from '../assets/images/leak_lock_emblem_1797061078198.jpg';
 
 export function Sidebar({
@@ -24,6 +26,7 @@ export function Sidebar({
   const navItems = [
     { id: 'dashboard', label: 'Overview', icon: Activity },
     { id: 'query', label: 'Query Workspace', icon: Database },
+    { id: 'database', label: 'Database Manager', icon: HardDrive },
     { id: 'history', label: 'Query History', icon: History },
     { id: 'privacy', label: 'Privacy Budget', icon: Gauge },
     { id: 'alerts', label: 'Leakage Alerts', icon: Bell, badge: unreadAlerts },
@@ -31,7 +34,7 @@ export function Sidebar({
     { id: 'admin', label: 'Admin Console', icon: ShieldCheck, adminOnly: true },
   ];
 
-  const filteredItems = navItems.filter((item) => !item.adminOnly || user.role === 'Admin');
+  const filteredItems = navItems.filter((item) => !item.adminOnly || isAdminRole(user.role));
 
   const content = (
     <div className="flex h-full w-60 flex-col bg-[#0B1528] text-slate-200 select-none">

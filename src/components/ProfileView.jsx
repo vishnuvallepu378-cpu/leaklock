@@ -10,7 +10,7 @@ import {
   Trash2,
   UserCircle,
 } from 'lucide-react';
-import { apiFetch } from '../api/client.js';
+import { apiFetch, isAdminRole } from '../api/client.js';
 
 function resizeImageToJpegDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -258,7 +258,7 @@ export function ProfileView({ user, onUserUpdated, onNavigateAdmin }) {
         </form>
       </div>
 
-      {user.role === 'Admin' ? (
+      {isAdminRole(user.role) ? (
         <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
           <div className="flex items-start justify-between gap-3">
             <div>

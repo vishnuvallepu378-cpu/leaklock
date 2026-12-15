@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { getDb } from '../db.js';
-import { requireAuth } from '../middleware/auth.js';
+import { getBranchDataDb, getDb } from '../db.js';
+import { requireAuth, resolveTargetBranchId } from '../middleware/auth.js';
 import { appendAuditLog } from '../services/auditLogger.js';
 
 const router = Router();
 router.use(requireAuth);
+
+const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,47}$/;
 
 const FILTER_COLUMNS = {
   department: ['Department A', 'Department B', 'Department C', 'Department D'],
@@ -14,13 +16,64 @@ const FILTER_COLUMNS = {
   age_bracket: ['25-34', '35-44', '45-54', '55+'],
 };
 
+const EMPLOYEE_NUMERIC_COLS = new Set(['salary', 'bonus', 'performance_score', 'tenure_years']);
+
 const BANNED_PATTERN =
   /;|--|\/\*|\*\/|\b(DROP|DELETE|UPDATE|INSERT|ALTER|CREATE|ATTACH|PRAGMA|UNION|EXEC|INTO|REPLACE|TRUNCATE|HAVING|GROUP\s+BY|ORDER\s+BY|LIMIT)\b/i;
 
 const SELECT_PATTERN =
-  /^SELECT\s+(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-z_]+)\s*\)\s+FROM\s+([a-z_]+)(?:\s+WHERE\s+(.+))?$/i;
+  /^SELECT\s+(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[a-z0-9_]+)\s*\)\s+FROM\s+([a-z0-9_]+)(?:\s+WHERE\s+(.+))?$/i;
 
-function parseQuery(raw) {
+function getBranchDatasetSchemas(masterDb, branchDb, branchId) {
+  const registered = masterDb
+    .prepare(
+      `SELECT table_name AS tableName, display_name AS displayName, row_count AS rowCount
+       FROM branch_datasets WHERE branch_id = ? ORDER BY id ASC`
+    )
+    .all(branchId);
+
+  const map = new Map();
+  map.set('employees', {
+    tableName: 'employees',
+    displayName: 'Employees (Protected Default)',
+    isBuiltIn: true,
+    numericCols: Array.from(EMPLOYEE_NUMERIC_COLS),
+    filterCols: Object.keys(FILTER_COLUMNS),
+    filterValues: FILTER_COLUMNS,
+  });
+
+  for (const ds of registered) {
+    if (!SAFE_IDENT_RE.test(ds.tableName) || ds.tableName === 'employees') continue;
+    const exists = branchDb
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(ds.tableName);
+    if (!exists) continue;
+    const cols = branchDb.prepare(`PRAGMA table_info("${ds.tableName}")`).all();
+    const numericCols = [];
+    const filterCols = [];
+    for (const c of cols) {
+      if (c.name === 'id') continue;
+      const upper = String(c.type || 'TEXT').toUpperCase();
+      if (upper === 'INTEGER' || upper === 'REAL') {
+        numericCols.push(c.name);
+      } else {
+        filterCols.push(c.name);
+      }
+    }
+    map.set(ds.tableName, {
+      tableName: ds.tableName,
+      displayName: ds.displayName || ds.tableName,
+      isBuiltIn: false,
+      numericCols,
+      filterCols,
+      allCols: cols.map((c) => c.name).filter((n) => n !== 'id'),
+      filterValues: {},
+    });
+  }
+  return map;
+}
+
+function parseQuery(raw, allowedTablesMap = null) {
   if (typeof raw !== 'string') {
     return { parsed: null, error: 'Query text must be a string.' };
   }
@@ -40,7 +93,7 @@ function parseQuery(raw) {
     return {
       parsed: null,
       error:
-        'Only parameterized single-aggregate queries on "employees" are allowed (e.g., SELECT AVG(salary) FROM employees WHERE department = \'Department A\'). Raw SELECT * row retrieval is blocked.',
+        'Only parameterized single-aggregate queries on an approved branch table are allowed (e.g., SELECT AVG(salary) FROM employees WHERE department = \'Department A\'). Raw SELECT * row retrieval is blocked.',
     };
   }
 
@@ -49,26 +102,41 @@ function parseQuery(raw) {
   const table = match[3].toLowerCase();
   const where = match[4];
 
-  if (table !== 'employees') {
-    return { parsed: null, error: `Access denied for table "${table}". Only "employees" is approved.` };
+  const tableSchema = allowedTablesMap
+    ? allowedTablesMap.get(table)
+    : table === 'employees'
+      ? {
+          tableName: 'employees',
+          isBuiltIn: true,
+          numericCols: Array.from(EMPLOYEE_NUMERIC_COLS),
+          filterCols: Object.keys(FILTER_COLUMNS),
+          allCols: [...Object.keys(FILTER_COLUMNS), ...EMPLOYEE_NUMERIC_COLS],
+        }
+      : null;
+
+  if (!tableSchema) {
+    return {
+      parsed: null,
+      error: `Access denied for table "${table}". Only "employees" and datasets uploaded to your branch are approved.`,
+    };
   }
 
-  const numeric = new Set(['salary', 'bonus', 'performance_score', 'tenure_years']);
+  const numericSet = new Set(tableSchema.numericCols);
   if (attribute === '*') {
     if (operation !== 'COUNT') {
       return { parsed: null, error: 'Wildcard "*" is only allowed inside COUNT(*).' };
     }
-  } else if (!numeric.has(attribute)) {
+  } else if (!numericSet.has(attribute)) {
     return {
       parsed: null,
-      error: `Attribute "${attribute}" is not an approved numeric aggregate target (salary, bonus, performance_score, tenure_years).`,
+      error: `Attribute "${attribute}" is not a numeric aggregate column on "${table}" (available: ${tableSchema.numericCols.join(', ') || 'none — use COUNT(*)'}).`,
     };
   }
 
   const filters = {};
   if (where) {
     for (const clause of where.split(/\s+AND\s+/i)) {
-      const clauseMatch = /^([a-z_]+)\s*=\s*'([^']+)'$/i.exec(clause.trim());
+      const clauseMatch = /^([a-z0-9_]+)\s*=\s*'([^']+)'$/i.exec(clause.trim());
       if (!clauseMatch) {
         return {
           parsed: null,
@@ -78,24 +146,39 @@ function parseQuery(raw) {
       }
       const column = clauseMatch[1].toLowerCase();
       const value = clauseMatch[2].trim();
-      const allowed = FILTER_COLUMNS[column];
-      if (!allowed) {
-        return {
-          parsed: null,
-          error: `Filter column "${column}" is not approved (allowed: department, gender, role_level, age_bracket).`,
-        };
+
+      if (table === 'employees') {
+        const allowed = FILTER_COLUMNS[column];
+        if (!allowed) {
+          return {
+            parsed: null,
+            error: `Filter column "${column}" is not approved (allowed: department, gender, role_level, age_bracket).`,
+          };
+        }
+        const matched = allowed.find((v) => v.toLowerCase() === value.toLowerCase());
+        if (!matched) {
+          return {
+            parsed: null,
+            error: `Invalid value "${value}" for "${column}". Allowed values: ${allowed.join(', ')}.`,
+          };
+        }
+        if (filters[column] && filters[column] !== matched) {
+          return { parsed: null, error: `Conflicting predicates on "${column}".` };
+        }
+        filters[column] = matched;
+      } else {
+        const validCols = new Set(tableSchema.allCols || []);
+        if (!SAFE_IDENT_RE.test(column) || !validCols.has(column)) {
+          return {
+            parsed: null,
+            error: `Filter column "${column}" does not exist on branch dataset "${table}".`,
+          };
+        }
+        if (filters[column] && filters[column] !== value) {
+          return { parsed: null, error: `Conflicting predicates on "${column}".` };
+        }
+        filters[column] = value;
       }
-      const matched = allowed.find((v) => v.toLowerCase() === value.toLowerCase());
-      if (!matched) {
-        return {
-          parsed: null,
-          error: `Invalid value "${value}" for "${column}". Allowed values: ${allowed.join(', ')}.`,
-        };
-      }
-      if (filters[column] && filters[column] !== matched) {
-        return { parsed: null, error: `Conflicting predicates on "${column}".` };
-      }
-      filters[column] = matched;
     }
   }
 
@@ -104,31 +187,31 @@ function parseQuery(raw) {
   return {
     parsed: {
       rawText: trimmed,
-      dataset: 'employees',
+      dataset: table,
       operation,
       attribute,
       filters,
-      normalizedSignature: `${operation}(${attribute})@employees[${sigFilters}]`,
+      normalizedSignature: `${operation}(${attribute})@${table}[${sigFilters}]`,
     },
     error: null,
   };
 }
 
-function evaluateCohort(db, parsed) {
+function evaluateCohort(branchDb, parsed) {
   const sortedKeys = Object.keys(parsed.filters).sort();
-  const clauses = sortedKeys.map((col) => `${col} = ?`);
+  const clauses = sortedKeys.map((col) => `"${col}" = ?`);
   const params = sortedKeys.map((col) => parsed.filters[col]);
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const attrCol = parsed.attribute === '*' ? '1' : parsed.attribute;
+  const attrCol = parsed.attribute === '*' ? '1' : `"${parsed.attribute}"`;
 
-  const rows = db
-    .prepare(`SELECT id, ${attrCol} AS val FROM protected_employees ${where} ORDER BY id ASC`)
+  const rows = branchDb
+    .prepare(`SELECT id, ${attrCol} AS val FROM "${parsed.dataset}" ${where} ORDER BY id ASC`)
     .all(...params);
 
   return {
     cohortSize: rows.length,
     rowIds: rows.map((r) => r.id),
-    values: rows.map((r) => Number(r.val)),
+    values: rows.map((r) => Number(r.val || 0)),
   };
 }
 
@@ -171,10 +254,10 @@ function countIntersection(a, b) {
   return count;
 }
 
-function analyzeSimilarity(db, userId, current, currentRowIds) {
-  const priors = db
+function analyzeSimilarity(masterDb, branchDb, userId, current, currentRowIds, allowedTablesMap) {
+  const priors = masterDb
     .prepare(
-      `SELECT id, query_text, normalized_signature, operation_type, target_attribute,
+      `SELECT id, dataset_name, query_text, normalized_signature, operation_type, target_attribute,
               filter_predicate, cohort_size, status, created_at
        FROM queries
        WHERE user_id = ? AND deleted_at IS NULL
@@ -195,8 +278,9 @@ function analyzeSimilarity(db, userId, current, currentRowIds) {
 
   for (const prior of priors) {
     const priorFilters = JSON.parse(prior.filter_predicate || '{}');
-    const { parsed: priorParsed } = parseQuery(prior.query_text);
-    const priorRowIds = priorParsed ? evaluateCohort(db, priorParsed).rowIds : [];
+    const { parsed: priorParsed } = parseQuery(prior.query_text, allowedTablesMap);
+    const sameDataset = prior.dataset_name === current.dataset;
+    const priorRowIds = priorParsed && sameDataset ? evaluateCohort(branchDb, priorParsed).rowIds : [];
     const priorSet = new Set(priorRowIds);
 
     const lexical = jaccard(currentTokens, tokenize(prior.query_text));
@@ -205,13 +289,13 @@ function analyzeSimilarity(db, userId, current, currentRowIds) {
     if (prior.target_attribute === current.attribute) structural += 0.35;
     structural += 0.3 * jaccard(currentKeys, new Set(Object.keys(priorFilters)));
 
-    const subset = setOverlap(currentSet, priorSet);
+    const subset = sameDataset ? setOverlap(currentSet, priorSet) : 0;
     const composite = Math.round((0.25 * lexical + 0.35 * structural + 0.4 * subset) * 10000) / 10000;
     const isExact = prior.status === 'Allowed' && prior.normalized_signature === current.normalizedSignature;
     if (isExact) exactRepeatDetected = true;
 
     let diffFlag = false;
-    if (prior.status === 'Allowed' && prior.target_attribute === current.attribute) {
+    if (sameDataset && prior.status === 'Allowed' && prior.target_attribute === current.attribute) {
       const inter = countIntersection(currentSet, priorSet);
       const subsetRel =
         (inter === currentSet.size && currentSet.size < priorSet.size) ||
@@ -300,7 +384,13 @@ function computeDpResult(operation, attribute, values, epsilon) {
     '*': 'records',
   };
 
-  const bounds = boundsMap[attribute];
+  let bounds = boundsMap[attribute];
+  if (!bounds && attribute !== '*' && values.length > 0) {
+    const maxAbs = Math.max(10, ...values.map((v) => Math.abs(v)));
+    const upper = Math.pow(10, Math.ceil(Math.log10(maxAbs + 1)));
+    const minVal = Math.min(...values) < 0 ? -upper : 0;
+    bounds = [minVal, upper];
+  }
   const n = Math.max(1, values.length);
   const clamped = bounds ? values.map((v) => Math.max(bounds[0], Math.min(bounds[1], v))) : values;
 
@@ -331,12 +421,13 @@ function computeDpResult(operation, attribute, values, epsilon) {
     noisy = operation === 'SUM' ? Math.max(0, noisy) : Math.max(bounds[0], Math.min(bounds[1], noisy));
     if (attribute === 'performance_score') noisy = Math.round(noisy * 100) / 100;
     else if (attribute === 'tenure_years') noisy = Math.round(noisy * 10) / 10;
-    else noisy = Math.round(noisy);
+    else noisy = Math.round(noisy * 100) / 100;
+    if (boundsMap[attribute]) noisy = attribute === 'performance_score' || attribute === 'tenure_years' ? noisy : Math.round(noisy);
   }
 
   return {
     noisyValue: noisy,
-    unit: unitsMap[attribute] || 'units',
+    unit: unitsMap[attribute] || (attribute === '*' ? 'records' : 'units'),
     sensitivity: Math.round(sensitivity * 10000) / 10000,
     scaleB: Math.round(scale * 10000) / 10000,
     epsilonUsed: epsilon,
@@ -350,9 +441,25 @@ function maxInt(minVal, candidate) {
   return Number.isFinite(candidate) ? Math.max(minVal, Math.floor(candidate)) : minVal;
 }
 
-router.get('/schema-info', (_req, res) => {
+router.get('/schema-info', (req, res) => {
+  const masterDb = getDb();
+  const branchId = resolveTargetBranchId(req, res, masterDb);
+  if (!branchId) return;
+  const branchDb = getBranchDataDb(branchId);
+  const schemaMap = getBranchDatasetSchemas(masterDb, branchDb, branchId);
+  const datasets = Array.from(schemaMap.values()).map((d) => ({
+    tableName: d.tableName,
+    displayName: d.displayName,
+    isBuiltIn: d.isBuiltIn,
+    numericCols: d.numericCols,
+    filterCols: d.filterCols,
+  }));
+
   res.json({
+    branchId,
+    branchName: req.targetBranch?.name || req.auth.branchName,
     approvedTable: 'employees',
+    datasets,
     operations: ['AVG', 'COUNT', 'SUM', 'MIN', 'MAX'],
     attributes: [
       { name: 'salary', label: 'Annual Salary (INR)', unit: 'INR', bounds: [30000, 350000] },
@@ -412,6 +519,15 @@ router.post('/submit', (req, res) => {
   }
 
   const db = getDb();
+  const targetBranchId = resolveTargetBranchId(req, res, db);
+  if (!targetBranchId) return;
+  const branchDb = getBranchDataDb(targetBranchId);
+  const allowedTablesMap = getBranchDatasetSchemas(db, branchDb, targetBranchId);
+  const branchThresholdRow = db
+    .prepare(`SELECT COALESCE(leakage_threshold, 75.0) AS leakageThreshold FROM branches WHERE id = ?`)
+    .get(targetBranchId);
+  const branchLeakageThreshold = Number(branchThresholdRow?.leakageThreshold ?? 75.0);
+
   const userId = req.auth.id;
   const budget = db
     .prepare(`SELECT total_epsilon, used_epsilon, max_query_epsilon FROM privacy_budgets WHERE user_id = ?`)
@@ -423,7 +539,7 @@ router.post('/submit', (req, res) => {
   }
 
   const remaining = Math.round(Math.max(0, budget.total_epsilon - budget.used_epsilon) * 10000) / 10000;
-  const { parsed, error: parseError } = parseQuery(resolved);
+  const { parsed, error: parseError } = parseQuery(resolved, allowedTablesMap);
 
   if (parseError || !parsed) {
     const raw = typeof resolved === 'string' ? resolved.trim().slice(0, 400) : '';
@@ -440,14 +556,14 @@ router.post('/submit', (req, res) => {
         userId,
         raw || '<empty>',
         parseError || 'Invalid query syntax.',
-        'Rewrite using approved single-aggregate SELECT syntax on employees.'
+        'Rewrite using approved single-aggregate SELECT syntax on an authorized branch table.'
       );
 
     const queryId = Number(info.lastInsertRowid);
     db.prepare(
       `INSERT INTO leakage_alerts (user_id, query_id, alert_type, severity, description, recommended_action)
        VALUES (?, ?, 'SQL_FIREWALL_BLOCK', 'Critical', ?, ?)`
-    ).run(userId, queryId, parseError || 'Invalid query syntax.', 'Use only approved single-aggregate queries on employees.');
+    ).run(userId, queryId, parseError || 'Invalid query syntax.', 'Use only approved single-aggregate queries on branch datasets.');
 
     const executionMs = Math.max(1, Date.now() - started);
     db.prepare(
@@ -470,7 +586,7 @@ router.post('/submit', (req, res) => {
       riskLevel: 'Critical',
       similarityScore: 0,
       epsilonCost: 0,
-      recommendedAction: 'Rewrite using approved single-aggregate SELECT syntax on employees.',
+      recommendedAction: 'Rewrite using approved single-aggregate SELECT syntax on an authorized branch table.',
       relatedQueries: [],
       dpResult: null,
       budget: {
@@ -483,8 +599,8 @@ router.post('/submit', (req, res) => {
     return;
   }
 
-  const evaluated = evaluateCohort(db, parsed);
-  const similarity = analyzeSimilarity(db, userId, parsed, evaluated.rowIds);
+  const evaluated = evaluateCohort(branchDb, parsed);
+  const similarity = analyzeSimilarity(db, branchDb, userId, parsed, evaluated.rowIds, allowedTablesMap);
   const cohortSize = evaluated.cohortSize;
 
   let allowed = true;
@@ -553,12 +669,25 @@ router.post('/submit', (req, res) => {
     const cohortPenalty = cohortSize < 12 ? 22 : cohortSize < 25 ? 10 : 3;
     const simPenalty = Math.round(similarity.maxSimilarityScore * 38);
     const epsPenalty = Math.round(epsilon * 18);
-    riskScore = Math.min(72, Math.max(8, cohortPenalty + simPenalty + epsPenalty));
-    riskLevel = riskScore >= 60 ? 'High' : riskScore >= 35 ? 'Medium' : 'Low';
-    recommended =
-      riskLevel === 'Low'
-        ? 'Safe execution within calibrated Laplace privacy budget.'
-        : 'Monitor cumulative cohort overlap on subsequent queries.';
+    riskScore = Math.min(95, Math.max(8, cohortPenalty + simPenalty + epsPenalty));
+    if (riskScore >= branchLeakageThreshold) {
+      allowed = false;
+      riskLevel = riskScore >= 80 ? 'Critical' : 'High';
+      blockReason = `Cumulative leakage score (${riskScore.toFixed(1)}) exceeded branch threshold (${branchLeakageThreshold.toFixed(1)}).`;
+      recommended = 'Broaden cohort filters, reduce epsilon allocation, or review branch threshold settings.';
+      alert = [
+        'CUMULATIVE_LEAKAGE_THRESHOLD_EXCEEDED',
+        riskLevel,
+        blockReason,
+        'Review cumulative exposure across branch queries before permitting further requests.',
+      ];
+    } else {
+      riskLevel = riskScore >= 60 ? 'High' : riskScore >= 35 ? 'Medium' : 'Low';
+      recommended =
+        riskLevel === 'Low'
+          ? 'Safe execution within calibrated Laplace privacy budget.'
+          : 'Monitor cumulative cohort overlap on subsequent queries.';
+    }
   }
 
   const info = db

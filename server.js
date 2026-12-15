@@ -3,10 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { getDb } from './server/db.js';
+import { createRateLimiter } from './server/middleware/rateLimit.js';
 import adminRouter from './server/routes/admin.js';
 import authRouter from './server/routes/auth.js';
 import { alertsRouter, dashboardRouter, privacyRouter } from './server/routes/dashboard.js';
+import { branchRouter, databaseRouter } from './server/routes/database.js';
 import queriesRouter from './server/routes/queries.js';
+import { reportsRouter } from './server/routes/reports.js';
 
 function resolvePort() {
   const args = process.argv.slice(2);
@@ -64,12 +67,26 @@ async function startServer() {
     res.json({ status: 'ok', service: 'Leak Lock' });
   });
 
-  app.use('/api/auth', authRouter);
-  app.use('/api/queries', queriesRouter);
+  const authRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    message: 'Authentication rate limit exceeded. Wait 60 seconds and try again.',
+  });
+  const queryRateLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 120,
+    message: 'Query execution rate limit exceeded. Slow down automated probing.',
+  });
+
+  app.use('/api/auth', authRateLimiter, authRouter);
+  app.use('/api/queries', queryRateLimiter, queriesRouter);
   app.use('/api/dashboard', dashboardRouter);
   app.use('/api/privacy', privacyRouter);
   app.use('/api/alerts', alertsRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/api/branch', branchRouter);
+  app.use('/api/database', databaseRouter);
+  app.use('/api/reports', reportsRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

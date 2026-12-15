@@ -1,4 +1,5 @@
 let memoryAuthToken = null;
+let activeTargetBranchId = null;
 
 export function setAuthToken(token) {
   memoryAuthToken = token ? token.trim() : null;
@@ -6,6 +7,14 @@ export function setAuthToken(token) {
 
 export function getAuthToken() {
   return memoryAuthToken;
+}
+
+export function setTargetBranchId(branchId) {
+  activeTargetBranchId = branchId != null && Number.isInteger(Number(branchId)) ? Number(branchId) : null;
+}
+
+export function getTargetBranchId() {
+  return activeTargetBranchId;
 }
 
 export function toBase64Utf8(value) {
@@ -46,6 +55,9 @@ export async function apiFetch(path, options = {}) {
   if (memoryAuthToken) {
     headers.set('Authorization', `Bearer ${memoryAuthToken}`);
   }
+  if (activeTargetBranchId != null && !headers.has('X-LeakLock-Branch-Id')) {
+    headers.set('X-LeakLock-Branch-Id', String(activeTargetBranchId));
+  }
 
   const res = await fetch(path, {
     ...options,
@@ -83,3 +95,47 @@ export async function apiFetch(path, options = {}) {
 
   return data ?? {};
 }
+
+export function isAdminRole(role) {
+  return role === 'Admin' || role === 'Super Admin' || role === 'Branch Admin';
+}
+
+export function isSuperAdminUser(user) {
+  if (!user) return false;
+  return (
+    user.role === 'Super Admin' ||
+    (isAdminRole(user.role) && (user.branchId === 1 || user.branchCode === 'main'))
+  );
+}
+
+export async function downloadBinaryFile(path, fallbackFilename) {
+  const headers = new Headers();
+  if (memoryAuthToken) {
+    headers.set('Authorization', `Bearer ${memoryAuthToken}`);
+  }
+  if (activeTargetBranchId != null) {
+    headers.set('X-LeakLock-Branch-Id', String(activeTargetBranchId));
+  }
+  const res = await fetch(path, { headers, credentials: 'same-origin' });
+  if (!res.ok) {
+    let msg = `Download failed (${res.status}).`;
+    try {
+      const errData = await res.json();
+      if (errData?.error) msg = errData.error;
+    } catch {
+      // ignore non-json
+    }
+    throw new ApiError(msg, res.status, null);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('Content-Disposition') || '';
+  const match = /filename="?([^";]+)"?/i.exec(disp);
+  const filename = match?.[1] || fallbackFilename;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
