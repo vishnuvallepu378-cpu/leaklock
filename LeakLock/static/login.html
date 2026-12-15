@@ -41,7 +41,7 @@
             branch_code: document.getElementById('branchCode').value || null,
           }),
         });
-        setToken(res.access_token);
+        setToken(res.access_token, res.refresh_token);
         window.location.href = res.user.role === 'Super Admin' ? '/static/admin.html' : '/static/branch.html';
       } catch (err) {
         const div = document.createElement('div');

@@ -19,6 +19,12 @@ CREATE TABLE IF NOT EXISTS branches (
   db_user VARCHAR(80) NOT NULL,
   db_credentials_enc TEXT NULL,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
+  status VARCHAR(20) NOT NULL DEFAULT 'Active',
+  suspended_until DATETIME NULL,
+  status_reason TEXT NULL,
+  db_access_enabled TINYINT(1) NOT NULL DEFAULT 1,
+  api_credentials_revoked TINYINT(1) NOT NULL DEFAULT 0,
+  api_key_version INT NOT NULL DEFAULT 1,
   leakage_threshold DOUBLE NOT NULL DEFAULT 75.0,
   deleted_at DATETIME NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -35,9 +41,42 @@ CREATE TABLE IF NOT EXISTS users (
   auth_provider VARCHAR(30) NOT NULL DEFAULT 'local',
   google_sub VARCHAR(120) NULL UNIQUE,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
+  account_status VARCHAR(20) NOT NULL DEFAULT 'Active',
+  suspended_until DATETIME NULL,
+  status_reason TEXT NULL,
+  deleted_at DATETIME NULL,
+  deleted_by INT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_users_role FOREIGN KEY (role_id) REFERENCES roles(id),
   CONSTRAINT fk_users_branch FOREIGN KEY (branch_id) REFERENCES branches(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  jti VARCHAR(64) NOT NULL UNIQUE,
+  refresh_token_hash VARCHAR(128) NOT NULL UNIQUE,
+  ip_address VARCHAR(64) NOT NULL DEFAULT 'unknown',
+  user_agent VARCHAR(255) NOT NULL DEFAULT 'unknown',
+  expires_at DATETIME NOT NULL,
+  refresh_expires_at DATETIME NOT NULL,
+  revoked_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_session_user FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS branch_backups (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  branch_id INT NOT NULL,
+  branch_code VARCHAR(40) NOT NULL,
+  db_name VARCHAR(80) NOT NULL,
+  backup_path VARCHAR(255) NOT NULL,
+  checksum_sha256 CHAR(64) NOT NULL,
+  table_count INT NOT NULL DEFAULT 0,
+  row_count INT NOT NULL DEFAULT 0,
+  verified TINYINT(1) NOT NULL DEFAULT 1,
+  created_by INT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS privacy_budgets (

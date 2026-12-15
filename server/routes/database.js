@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { getBranchDataDb, getDb } from '../db.js';
-import { requireAdmin, requireAuth, resolveTargetBranchId } from '../middleware/auth.js';
+import { ensureBranchDbAccess, requireAdmin, requireAuth, resolveTargetBranchId } from '../middleware/auth.js';
 import { appendAuditLog } from '../services/auditLogger.js';
 
 export const branchRouter = Router();
@@ -134,7 +134,10 @@ branchRouter.get('/dashboard', (req, res) => {
   const branch = masterDb
     .prepare(
       `SELECT id, name, code, db_connection_name AS dbName, db_user AS dbUser,
-              COALESCE(is_active, 1) AS isActive, COALESCE(leakage_threshold, 75.0) AS leakageThreshold,
+              COALESCE(is_active, 1) AS isActive, COALESCE(status, 'Active') AS status,
+              COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked,
+              COALESCE(leakage_threshold, 75.0) AS leakageThreshold,
               created_at AS createdAt
        FROM branches WHERE id = ? AND deleted_at IS NULL`
     )
@@ -145,7 +148,8 @@ branchRouter.get('/dashboard', (req, res) => {
     return;
   }
 
-  const tables = getBranchTables(branchId);
+  const dbConnected = Boolean(branch.dbAccessEnabled && !branch.apiCredentialsRevoked);
+  const tables = dbConnected ? getBranchTables(branchId) : [];
   const queryStats = masterDb
     .prepare(
       `SELECT COUNT(*) AS totalQueries,
@@ -184,7 +188,9 @@ branchRouter.get('/dashboard', (req, res) => {
     branch: {
       ...branch,
       isActive: Boolean(branch.isActive),
-      connected: true,
+      dbAccessEnabled: Boolean(branch.dbAccessEnabled),
+      apiCredentialsRevoked: Boolean(branch.apiCredentialsRevoked),
+      connected: dbConnected,
     },
     metrics: {
       totalDatasets: tables.length,
@@ -209,7 +215,10 @@ branchRouter.get('/database-info', (req, res) => {
   const branch = masterDb
     .prepare(
       `SELECT id, name, code, db_connection_name AS dbName, db_user AS dbUser,
-              COALESCE(is_active, 1) AS isActive, COALESCE(leakage_threshold, 75.0) AS leakageThreshold
+              COALESCE(is_active, 1) AS isActive, COALESCE(status, 'Active') AS status,
+              COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked,
+              COALESCE(leakage_threshold, 75.0) AS leakageThreshold
        FROM branches WHERE id = ? AND deleted_at IS NULL`
     )
     .get(branchId);
@@ -217,7 +226,8 @@ branchRouter.get('/database-info', (req, res) => {
     res.status(404).json({ error: 'Branch not found.' });
     return;
   }
-  const tables = getBranchTables(branchId);
+  const dbConnected = Boolean(branch.dbAccessEnabled && !branch.apiCredentialsRevoked);
+  const tables = dbConnected ? getBranchTables(branchId) : [];
   res.json({
     branchId: branch.id,
     branchName: branch.name,
@@ -225,7 +235,9 @@ branchRouter.get('/database-info', (req, res) => {
     databaseName: branch.dbName || `leaklock_branch_${branch.id}.db`,
     databaseUser: branch.dbUser || `ll_branch_${branch.id}_ro`,
     isolated: true,
-    connected: true,
+    connected: dbConnected,
+    dbAccessEnabled: Boolean(branch.dbAccessEnabled),
+    apiCredentialsRevoked: Boolean(branch.apiCredentialsRevoked),
     leakageThreshold: branch.leakageThreshold,
     tableCount: tables.length,
     tables,
@@ -236,6 +248,7 @@ databaseRouter.get('/tables', (req, res) => {
   const masterDb = getDb();
   const branchId = resolveTargetBranchId(req, res, masterDb);
   if (!branchId) return;
+  if (!ensureBranchDbAccess(req, res, masterDb, branchId)) return;
   const tables = getBranchTables(branchId);
   const datasets = masterDb
     .prepare(
@@ -260,6 +273,7 @@ databaseRouter.post('/tables', requireAdmin, (req, res) => {
   const masterDb = getDb();
   const branchId = resolveTargetBranchId(req, res, masterDb);
   if (!branchId) return;
+  if (!ensureBranchDbAccess(req, res, masterDb, branchId)) return;
 
   const body = req.body ?? {};
   const rawName = String(body.tableName || '').trim().toLowerCase();
@@ -320,6 +334,7 @@ databaseRouter.post('/upload', requireAdmin, (req, res) => {
   const masterDb = getDb();
   const branchId = resolveTargetBranchId(req, res, masterDb);
   if (!branchId) return;
+  if (!ensureBranchDbAccess(req, res, masterDb, branchId)) return;
   const body = req.body ?? {};
   const rawName = String(body.tableName || '')
     .trim()
@@ -408,6 +423,7 @@ databaseRouter.get('/tables/:tableName', (req, res) => {
   const masterDb = getDb();
   const branchId = resolveTargetBranchId(req, res, masterDb);
   if (!branchId) return;
+  if (!ensureBranchDbAccess(req, res, masterDb, branchId)) return;
 
   const tableName = String(req.params.tableName || '').trim();
   if (!SAFE_IDENT_RE.test(tableName) || tableName.startsWith('sqlite_')) {

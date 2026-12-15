@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { getBranchDataDb, getDb } from '../db.js';
-import { requireAuth, resolveTargetBranchId } from '../middleware/auth.js';
+import { ensureBranchDbAccess, requireAuth, resolveTargetBranchId } from '../middleware/auth.js';
 import { appendAuditLog } from '../services/auditLogger.js';
 
 const router = Router();
@@ -445,6 +445,7 @@ router.get('/schema-info', (req, res) => {
   const masterDb = getDb();
   const branchId = resolveTargetBranchId(req, res, masterDb);
   if (!branchId) return;
+  if (!ensureBranchDbAccess(req, res, masterDb, branchId)) return;
   const branchDb = getBranchDataDb(branchId);
   const schemaMap = getBranchDatasetSchemas(masterDb, branchDb, branchId);
   const datasets = Array.from(schemaMap.values()).map((d) => ({
@@ -521,6 +522,7 @@ router.post('/submit', (req, res) => {
   const db = getDb();
   const targetBranchId = resolveTargetBranchId(req, res, db);
   if (!targetBranchId) return;
+  if (!ensureBranchDbAccess(req, res, db, targetBranchId)) return;
   const branchDb = getBranchDataDb(targetBranchId);
   const allowedTablesMap = getBranchDatasetSchemas(db, branchDb, targetBranchId);
   const branchThresholdRow = db

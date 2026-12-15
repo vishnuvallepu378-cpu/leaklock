@@ -12,6 +12,10 @@ class GoogleAuthRequest(BaseModel):
     id_token: str
 
 
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
 class BranchCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=100)
     branch_code: str = Field(..., min_length=2, max_length=40)
@@ -27,6 +31,55 @@ class BranchUpdateRequest(BaseModel):
     is_active: Optional[bool] = None
     leakage_threshold: Optional[float] = Field(default=None, ge=10.0, le=100.0)
     assign_admin_user_id: Optional[int] = None
+
+
+class AdminCreateRequest(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=120)
+    email: str
+    password: str = Field(..., min_length=8, max_length=128)
+    branch_id: int = Field(..., ge=1)
+    role: str = "Branch Admin"
+
+
+class AdminUpdateRequest(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    email: Optional[str] = None
+    branch_id: Optional[int] = Field(default=None, ge=1)
+    role: Optional[str] = None
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str = Field(..., min_length=8, max_length=128)
+    reason: Optional[str] = None
+
+
+class StatusReasonRequest(BaseModel):
+    reason: Optional[str] = None
+
+
+class SuspendRequest(BaseModel):
+    duration_hours: Optional[int] = Field(default=24, ge=1, le=8760)
+    suspended_until: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class DeleteAdminRequest(BaseModel):
+    confirm_text: Optional[str] = None
+    confirm_delete: Optional[bool] = None
+    reassign_to_admin_id: Optional[int] = None
+    reason: Optional[str] = None
+
+
+class BranchDbAccessRequest(BaseModel):
+    enabled: bool
+    reason: Optional[str] = None
+
+
+class DeleteBranchRequest(BaseModel):
+    confirm_branch_code: Optional[str] = None
+    confirm_delete: Optional[bool] = None
+    reason: Optional[str] = None
+    admin_password: Optional[str] = None
 
 
 class ColumnDef(BaseModel):

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import {
+  backupAndDeleteBranchStorage,
   closeBranchDataDb,
   getActiveDbStatus,
   getDb,
@@ -22,6 +23,27 @@ const router = Router();
 router.use(requireAuth, requireAdmin);
 
 const BRANCH_CODE_RE = /^[a-z0-9][a-z0-9_-]{1,30}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const USERNAME_RE = /^[a-zA-Z0-9_.-]{3,32}$/;
+
+function sanitizeReason(val) {
+  return typeof val === 'string' && val.trim() ? val.trim().slice(0, 240) : null;
+}
+
+function parseSuspendUntil(hoursRaw, untilRaw) {
+  if (typeof untilRaw === 'string' && untilRaw.trim()) {
+    const ms = Date.parse(untilRaw.trim());
+    if (!Number.isFinite(ms) || ms <= Date.now()) {
+      return { error: 'Suspension end time must be a valid future timestamp.' };
+    }
+    return { iso: new Date(ms).toISOString() };
+  }
+  const hours = Number(hoursRaw ?? 24);
+  if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365) {
+    return { error: 'Suspension duration must be between 1 and 8760 hours.' };
+  }
+  return { iso: new Date(Date.now() + hours * 3600 * 1000).toISOString() };
+}
 
 router.get('/overview', (req, res) => {
   const db = getDb();
@@ -31,9 +53,9 @@ router.get('/overview', (req, res) => {
   const userStats = db
     .prepare(
       `SELECT COUNT(*) AS totalUsers,
-              COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS activeUsers
+              COALESCE(SUM(CASE WHEN is_active = 1 AND COALESCE(account_status, 'Active') = 'Active' THEN 1 ELSE 0 END), 0) AS activeUsers
        FROM users
-       WHERE branch_id = ?`
+       WHERE branch_id = ? AND deleted_at IS NULL`
     )
     .get(branchId);
 
@@ -70,7 +92,9 @@ router.get('/overview', (req, res) => {
   const users = db
     .prepare(
       `SELECT u.id, u.username, u.full_name AS fullName, u.email, r.name AS role, u.auth_provider AS authProvider,
-              u.is_active AS isActive, u.email_verified AS emailVerified, u.created_at AS createdAt,
+              u.is_active AS isActive, COALESCE(u.account_status, CASE WHEN u.is_active = 1 THEN 'Active' ELSE 'Blocked' END) AS accountStatus,
+              u.suspended_until AS suspendedUntil, u.status_reason AS statusReason,
+              u.email_verified AS emailVerified, u.created_at AS createdAt,
               u.branch_id AS branchId, b.name AS branchName, b.code AS branchCode,
               pb.total_epsilon AS totalEpsilon, pb.used_epsilon AS usedEpsilon,
               (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.deleted_at IS NULL) AS queryCount,
@@ -79,7 +103,7 @@ router.get('/overview', (req, res) => {
        INNER JOIN roles r ON r.id = u.role_id
        INNER JOIN branches b ON b.id = u.branch_id
        LEFT JOIN privacy_budgets pb ON pb.user_id = u.id
-       WHERE u.branch_id = ?
+       WHERE u.branch_id = ? AND u.deleted_at IS NULL
        ORDER BY u.id ASC`
     )
     .all(branchId);
@@ -149,6 +173,11 @@ router.get('/overview', (req, res) => {
   const branchMeta = db
     .prepare(
       `SELECT id, name, code, COALESCE(is_active, 1) AS isActive,
+              COALESCE(status, CASE WHEN COALESCE(is_active, 1) = 1 THEN 'Active' ELSE 'Blocked' END) AS status,
+              suspended_until AS suspendedUntil, status_reason AS statusReason,
+              COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked,
+              COALESCE(api_key_version, 1) AS apiKeyVersion,
               COALESCE(leakage_threshold, 75.0) AS leakageThreshold,
               db_connection_name AS dbName, db_user AS dbUser
        FROM branches WHERE id = ?`
@@ -165,7 +194,7 @@ router.get('/overview', (req, res) => {
          FROM branches WHERE deleted_at IS NULL`
       )
       .get();
-    const globalUsers = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get().cnt;
+    const globalUsers = db.prepare(`SELECT COUNT(*) AS cnt FROM users WHERE deleted_at IS NULL`).get().cnt;
     const globalQueries = db
       .prepare(
         `SELECT COUNT(*) AS totalQueries,
@@ -194,6 +223,12 @@ router.get('/overview', (req, res) => {
       name: branchMeta?.name || req.auth.branchName,
       code: branchMeta?.code || req.auth.branchCode,
       isActive: Boolean(branchMeta?.isActive ?? 1),
+      status: branchMeta?.status || 'Active',
+      suspendedUntil: branchMeta?.suspendedUntil || null,
+      statusReason: branchMeta?.statusReason || null,
+      dbAccessEnabled: Boolean(branchMeta?.dbAccessEnabled ?? 1),
+      apiCredentialsRevoked: Boolean(branchMeta?.apiCredentialsRevoked ?? 0),
+      apiKeyVersion: branchMeta?.apiKeyVersion ?? 1,
       leakageThreshold: branchMeta?.leakageThreshold ?? 75.0,
       dbName: branchMeta?.dbName || `leaklock_branch_${branchId}.db`,
       dbUser: branchMeta?.dbUser || `ll_branch_${branchId}_ro`,
@@ -603,6 +638,740 @@ router.get('/master-overview', requireSuperAdmin, (_req, res) => {
   });
 });
 
+router.get('/admins', requireSuperAdmin, (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT u.id, u.username, u.full_name AS fullName, u.email, r.name AS role,
+              u.branch_id AS branchId, b.name AS branchName, b.code AS branchCode,
+              b.db_connection_name AS dbConnectionName,
+              u.auth_provider AS authProvider, u.is_active AS isActive,
+              COALESCE(u.account_status, CASE WHEN u.is_active = 1 THEN 'Active' ELSE 'Blocked' END) AS accountStatus,
+              u.suspended_until AS suspendedUntil, u.status_reason AS statusReason,
+              u.created_at AS createdAt, u.updated_at AS updatedAt,
+              (SELECT COUNT(*) FROM user_sessions s
+               WHERE s.user_id = u.id AND s.revoked_at IS NULL AND datetime(s.expires_at) > datetime('now')) AS activeSessions,
+              (SELECT MAX(s.created_at) FROM user_sessions s WHERE s.user_id = u.id) AS lastLoginAt,
+              (SELECT COUNT(*) FROM queries q WHERE q.user_id = u.id AND q.deleted_at IS NULL) AS queryCount
+       FROM users u
+       INNER JOIN roles r ON r.id = u.role_id
+       INNER JOIN branches b ON b.id = u.branch_id
+       WHERE u.deleted_at IS NULL
+         AND COALESCE(u.account_status, 'Active') != 'Deleted'
+         AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')
+       ORDER BY u.id ASC`
+    )
+    .all();
+
+  res.json({
+    admins: rows.map((a) => ({
+      ...a,
+      isActive: Boolean(a.isActive),
+    })),
+  });
+});
+
+router.post('/admins', requireSuperAdmin, (req, res) => {
+  const body = req.body ?? {};
+  const fullName = String(body.fullName || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const rawUsername = String(body.username || '').trim().toLowerCase();
+  const username = rawUsername || (email ? email.split('@')[0].replace(/[^a-z0-9_.-]+/g, '_').slice(0, 24) : '');
+  const password = body.password;
+  const branchId = Number(body.branchId || 1);
+  const roleName = ['Super Admin', 'Branch Admin', 'Admin'].includes(body.role) ? body.role : 'Branch Admin';
+
+  if (fullName.length < 2 || fullName.length > 100 || !EMAIL_RE.test(email)) {
+    res.status(400).json({ error: 'Valid full name (2-100 chars) and email are required.' });
+    return;
+  }
+  if (!USERNAME_RE.test(username)) {
+    res.status(400).json({ error: 'Username must be 3-32 valid characters.' });
+    return;
+  }
+  if (
+    typeof password !== 'string' ||
+    password.length < 8 ||
+    !/[A-Z]/.test(password) ||
+    !/[a-z]/.test(password) ||
+    !/[0-9]/.test(password)
+  ) {
+    res.status(400).json({
+      error: 'Password must be at least 8 characters with uppercase, lowercase, and numeric characters.',
+    });
+    return;
+  }
+
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Target branch not found or deleted.' });
+    return;
+  }
+  if (db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email)) {
+    res.status(409).json({ error: 'An account with this email already exists.' });
+    return;
+  }
+  if (db.prepare(`SELECT id FROM users WHERE LOWER(username) = ?`).get(username)) {
+    res.status(409).json({ error: 'An account with this username already exists.' });
+    return;
+  }
+
+  const roleRow = db.prepare(`SELECT id FROM roles WHERE name = ?`).get(roleName);
+  if (!roleRow) {
+    res.status(400).json({ error: 'Requested administrator role was not found.' });
+    return;
+  }
+
+  const info = db
+    .prepare(
+      `INSERT INTO users
+       (username, full_name, email, password_hash, role_id, branch_id, auth_provider, is_active, account_status, email_verified)
+       VALUES (?, ?, ?, ?, ?, ?, 'local', 1, 'Active', 1)`
+    )
+    .run(username, fullName, email, hashPassword(password), roleRow.id, branchId);
+
+  const newAdminId = Number(info.lastInsertRowid);
+  db.prepare(
+    `INSERT OR IGNORE INTO privacy_budgets (user_id, total_epsilon, used_epsilon, max_query_epsilon)
+     VALUES (?, 5.0, 0.0, 1.0)`
+  ).run(newAdminId);
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'SUPER_ADMIN_CREATED_BRANCH_ADMIN',
+    details: {
+      outcome: 'Created',
+      actorEmail: req.auth.email,
+      targetAdminId: newAdminId,
+      targetEmail: email,
+      role: roleName,
+      branchId: branch.id,
+      branchCode: branch.code,
+      ip: req.ip || 'unknown',
+    },
+  });
+
+  res.status(201).json({
+    ok: true,
+    admin: {
+      id: newAdminId,
+      username,
+      fullName,
+      email,
+      role: roleName,
+      branchId: branch.id,
+      branchName: branch.name,
+      branchCode: branch.code,
+      isActive: true,
+      accountStatus: 'Active',
+    },
+    message: `Administrator "${fullName}" (${email}) created for ${branch.name}.`,
+  });
+});
+
+router.get('/admins/:id', requireSuperAdmin, (req, res) => {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+
+  const db = getDb();
+  const admin = db
+    .prepare(
+      `SELECT u.id, u.username, u.full_name AS fullName, u.email, r.name AS role,
+              u.branch_id AS branchId, b.name AS branchName, b.code AS branchCode,
+              b.db_connection_name AS dbConnectionName,
+              u.auth_provider AS authProvider, u.is_active AS isActive,
+              COALESCE(u.account_status, CASE WHEN u.is_active = 1 THEN 'Active' ELSE 'Blocked' END) AS accountStatus,
+              u.suspended_until AS suspendedUntil, u.status_reason AS statusReason,
+              u.created_at AS createdAt, u.updated_at AS updatedAt
+       FROM users u
+       INNER JOIN roles r ON r.id = u.role_id
+       INNER JOIN branches b ON b.id = u.branch_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+
+  if (!admin) {
+    res.status(404).json({ error: 'Branch administrator not found.' });
+    return;
+  }
+
+  const sessions = db
+    .prepare(
+      `SELECT id, remember_me AS rememberMe, ip_address AS ipAddress, user_agent AS userAgent,
+              expires_at AS expiresAt, revoked_at AS revokedAt, created_at AS createdAt
+       FROM user_sessions
+       WHERE user_id = ?
+       ORDER BY id DESC LIMIT 20`
+    )
+    .all(adminId);
+
+  const allAudit = getSanitizedAuditLogs(db, 120);
+  const activityHistory = allAudit
+    .filter((log) => log.userId === adminId || log.summary?.targetAdminId === adminId || log.summary?.targetUserId === adminId)
+    .slice(0, 30);
+
+  res.json({
+    admin: { ...admin, isActive: Boolean(admin.isActive) },
+    sessions: sessions.map((s) => ({
+      ...s,
+      rememberMe: Boolean(s.rememberMe),
+      active: !s.revokedAt && Date.parse(s.expiresAt) > Date.now(),
+    })),
+    activityHistory,
+  });
+});
+
+router.put('/admins/:id', requireSuperAdmin, (req, res) => {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+
+  const db = getDb();
+  const target = db
+    .prepare(
+      `SELECT u.id, u.full_name, u.email, u.username, u.branch_id, r.name AS role
+       FROM users u
+       INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found.' });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const nextFullName = 'fullName' in body ? String(body.fullName || '').trim() : target.full_name;
+  const nextEmail = 'email' in body ? String(body.email || '').trim().toLowerCase() : target.email;
+  const nextUsername = 'username' in body ? String(body.username || '').trim().toLowerCase() : target.username;
+  const nextBranchId = 'branchId' in body ? Number(body.branchId) : target.branch_id;
+  const nextRoleName = 'role' in body ? String(body.role || '') : target.role;
+
+  if (nextFullName.length < 2 || nextFullName.length > 100 || !EMAIL_RE.test(nextEmail)) {
+    res.status(400).json({ error: 'Valid full name and email are required.' });
+    return;
+  }
+  if (nextUsername && !USERNAME_RE.test(nextUsername)) {
+    res.status(400).json({ error: 'Username must be 3-32 valid characters.' });
+    return;
+  }
+  if (!['Super Admin', 'Branch Admin', 'Admin'].includes(nextRoleName)) {
+    res.status(400).json({ error: 'Invalid administrator role.' });
+    return;
+  }
+  if (adminId === req.auth.id && target.role === 'Super Admin' && nextRoleName !== 'Super Admin') {
+    res.status(400).json({ error: 'Cannot demote your own Super Admin role while signed in.' });
+    return;
+  }
+
+  const branch = db.prepare(`SELECT id, name FROM branches WHERE id = ? AND deleted_at IS NULL`).get(nextBranchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Target branch not found.' });
+    return;
+  }
+  if (db.prepare(`SELECT id FROM users WHERE LOWER(email) = ? AND id != ?`).get(nextEmail, adminId)) {
+    res.status(409).json({ error: 'Another user already uses that email address.' });
+    return;
+  }
+  if (nextUsername && db.prepare(`SELECT id FROM users WHERE LOWER(username) = ? AND id != ?`).get(nextUsername, adminId)) {
+    res.status(409).json({ error: 'Another user already uses that username.' });
+    return;
+  }
+
+  const roleRow = db.prepare(`SELECT id FROM roles WHERE name = ?`).get(nextRoleName);
+  db.prepare(
+    `UPDATE users
+     SET full_name = ?, email = ?, username = ?, branch_id = ?, role_id = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(nextFullName, nextEmail, nextUsername || null, nextBranchId, roleRow.id, adminId);
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'SUPER_ADMIN_UPDATED_BRANCH_ADMIN',
+    details: {
+      outcome: 'Updated',
+      actorEmail: req.auth.email,
+      targetAdminId: adminId,
+      targetEmail: nextEmail,
+      branchId: nextBranchId,
+      role: nextRoleName,
+      ip: req.ip || 'unknown',
+    },
+  });
+
+  res.json({ ok: true, message: `Administrator "${nextFullName}" updated.` });
+});
+
+function handleBlockAdmin(req, res) {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+  if (adminId === req.auth.id) {
+    res.status(400).json({ error: 'You cannot block your own active administrator account.' });
+    return;
+  }
+
+  const db = getDb();
+  const target = db
+    .prepare(
+      `SELECT u.id, u.email, u.full_name, u.branch_id, r.name AS role
+       FROM users u INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found.' });
+    return;
+  }
+
+  if (target.role === 'Super Admin' || target.branch_id === 1) {
+    const activeSuperAdmins = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM users u INNER JOIN roles r ON r.id = u.role_id
+         WHERE u.deleted_at IS NULL AND u.is_active = 1 AND COALESCE(u.account_status, 'Active') = 'Active'
+           AND (r.name = 'Super Admin' OR (u.branch_id = 1 AND r.name IN ('Admin', 'Branch Admin')))
+           AND u.id != ?`
+      )
+      .get(adminId).cnt;
+    if (activeSuperAdmins === 0) {
+      res.status(400).json({ error: 'Cannot block the last remaining active Super Administrator account.' });
+      return;
+    }
+  }
+
+  const reason = sanitizeReason(req.body?.reason) || 'Blocked by Super Administrator';
+  let revokedSessions = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `UPDATE users
+       SET is_active = 0, account_status = 'Blocked', suspended_until = NULL, status_reason = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(reason, adminId);
+    const rev = db
+      .prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`)
+      .run(adminId);
+    revokedSessions = Number(rev.changes || 0);
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'SUPER_ADMIN_BLOCKED_ADMIN',
+      details: {
+        outcome: 'Blocked',
+        actorEmail: req.auth.email,
+        targetAdminId: adminId,
+        targetEmail: target.email,
+        branchId: target.branch_id,
+        revokedSessions,
+        reason,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({
+    ok: true,
+    adminId,
+    accountStatus: 'Blocked',
+    revokedSessions,
+    message: `Administrator "${target.full_name}" blocked and ${revokedSessions} session(s) revoked. Branch database remains intact.`,
+  });
+}
+
+function handleUnblockAdmin(req, res) {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+
+  const db = getDb();
+  const target = db
+    .prepare(
+      `SELECT u.id, u.email, u.full_name, u.branch_id
+       FROM users u INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found.' });
+    return;
+  }
+
+  const reason = sanitizeReason(req.body?.reason) || 'Unblocked by Super Administrator';
+  db.prepare(
+    `UPDATE users
+     SET is_active = 1, account_status = 'Active', suspended_until = NULL, status_reason = NULL, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(adminId);
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'SUPER_ADMIN_UNBLOCKED_ADMIN',
+    details: {
+      outcome: 'Unblocked',
+      actorEmail: req.auth.email,
+      targetAdminId: adminId,
+      targetEmail: target.email,
+      branchId: target.branch_id,
+      reason,
+      ip: req.ip || 'unknown',
+    },
+  });
+
+  res.json({
+    ok: true,
+    adminId,
+    accountStatus: 'Active',
+    message: `Administrator "${target.full_name}" unblocked and restored.`,
+  });
+}
+
+function handleSuspendAdmin(req, res) {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+  if (adminId === req.auth.id) {
+    res.status(400).json({ error: 'You cannot suspend your own active administrator account.' });
+    return;
+  }
+
+  const parsedUntil = parseSuspendUntil(req.body?.durationHours, req.body?.suspendedUntil);
+  if (parsedUntil.error) {
+    res.status(400).json({ error: parsedUntil.error });
+    return;
+  }
+
+  const db = getDb();
+  const target = db
+    .prepare(
+      `SELECT u.id, u.email, u.full_name, u.branch_id, r.name AS role
+       FROM users u INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found.' });
+    return;
+  }
+
+  const reason = sanitizeReason(req.body?.reason) || 'Temporarily suspended by Super Administrator';
+  let revokedSessions = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `UPDATE users
+       SET is_active = 0, account_status = 'Suspended', suspended_until = ?, status_reason = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(parsedUntil.iso, reason, adminId);
+    const rev = db
+      .prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`)
+      .run(adminId);
+    revokedSessions = Number(rev.changes || 0);
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'SUPER_ADMIN_SUSPENDED_ADMIN',
+      details: {
+        outcome: 'Suspended',
+        actorEmail: req.auth.email,
+        targetAdminId: adminId,
+        targetEmail: target.email,
+        branchId: target.branch_id,
+        suspendedUntil: parsedUntil.iso,
+        revokedSessions,
+        reason,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({
+    ok: true,
+    adminId,
+    accountStatus: 'Suspended',
+    suspendedUntil: parsedUntil.iso,
+    revokedSessions,
+    message: `Administrator "${target.full_name}" suspended until ${new Date(parsedUntil.iso).toLocaleString()}.`,
+  });
+}
+
+router.patch('/admins/:id/block', requireSuperAdmin, handleBlockAdmin);
+router.post('/admins/:id/block', requireSuperAdmin, handleBlockAdmin);
+router.patch('/admins/:id/unblock', requireSuperAdmin, handleUnblockAdmin);
+router.post('/admins/:id/unblock', requireSuperAdmin, handleUnblockAdmin);
+router.patch('/admins/:id/suspend', requireSuperAdmin, handleSuspendAdmin);
+router.post('/admins/:id/suspend', requireSuperAdmin, handleSuspendAdmin);
+
+router.post('/admins/:id/reset-password', requireSuperAdmin, (req, res) => {
+  const adminId = Number(req.params.id);
+  const newPassword = req.body?.newPassword;
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+  if (
+    typeof newPassword !== 'string' ||
+    newPassword.length < 8 ||
+    !/[A-Z]/.test(newPassword) ||
+    !/[a-z]/.test(newPassword) ||
+    !/[0-9]/.test(newPassword)
+  ) {
+    res.status(400).json({
+      error: 'New password must be at least 8 characters with uppercase, lowercase, and numeric characters.',
+    });
+    return;
+  }
+
+  const db = getDb();
+  const target = db
+    .prepare(
+      `SELECT u.id, u.email, u.full_name FROM users u INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found.' });
+    return;
+  }
+
+  const reason = sanitizeReason(req.body?.reason) || 'Password reset by Super Administrator';
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      hashPassword(newPassword),
+      adminId
+    );
+    if (adminId !== req.auth.id) {
+      db.prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(
+        adminId
+      );
+    }
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'SUPER_ADMIN_RESET_ADMIN_PASSWORD',
+      details: {
+        outcome: 'Reset',
+        actorEmail: req.auth.email,
+        targetAdminId: adminId,
+        targetEmail: target.email,
+        reason,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({ ok: true, message: `Password reset for administrator "${target.full_name}" (${target.email}).` });
+});
+
+router.post('/admins/:id/revoke-sessions', requireSuperAdmin, (req, res) => {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+  const db = getDb();
+  const target = db
+    .prepare(`SELECT id, email, full_name FROM users WHERE id = ? AND deleted_at IS NULL`)
+    .get(adminId);
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found.' });
+    return;
+  }
+  const rev = db
+    .prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`)
+    .run(adminId);
+  const revokedCount = Number(rev.changes || 0);
+
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'SUPER_ADMIN_REVOKED_ADMIN_SESSIONS',
+    details: {
+      outcome: 'Revoked',
+      actorEmail: req.auth.email,
+      targetAdminId: adminId,
+      targetEmail: target.email,
+      revokedSessions: revokedCount,
+      reason: sanitizeReason(req.body?.reason) || 'Manual session & refresh token revocation',
+      ip: req.ip || 'unknown',
+    },
+  });
+
+  res.json({
+    ok: true,
+    revokedSessions: revokedCount,
+    message: `Revoked ${revokedCount} active session(s) and refresh token(s) for ${target.email}.`,
+  });
+});
+
+function handleDeleteAdmin(req, res) {
+  const adminId = Number(req.params.id);
+  if (!Number.isInteger(adminId) || adminId <= 0) {
+    res.status(400).json({ error: 'Invalid administrator ID.' });
+    return;
+  }
+  if (adminId === req.auth.id) {
+    res.status(400).json({ error: 'You cannot delete your own active Super Administrator account.' });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const db = getDb();
+  const target = db
+    .prepare(
+      `SELECT u.id, u.email, u.username, u.full_name, u.branch_id, r.name AS role,
+              b.name AS branch_name, b.code AS branch_code, b.deleted_at AS branch_deleted_at
+       FROM users u
+       INNER JOIN roles r ON r.id = u.role_id
+       INNER JOIN branches b ON b.id = u.branch_id
+       WHERE u.id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(adminId);
+
+  if (!target) {
+    res.status(404).json({ error: 'Administrator not found or already deleted.' });
+    return;
+  }
+
+  if (target.role === 'Super Admin' || target.branch_id === 1) {
+    const otherSuperAdmins = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM users u INNER JOIN roles r ON r.id = u.role_id
+         WHERE u.deleted_at IS NULL AND u.is_active = 1 AND COALESCE(u.account_status, 'Active') = 'Active'
+           AND (r.name = 'Super Admin' OR (u.branch_id = 1 AND r.name IN ('Admin', 'Branch Admin')))
+           AND u.id != ?`
+      )
+      .get(adminId).cnt;
+    if (otherSuperAdmins === 0) {
+      res.status(400).json({ error: 'Cannot delete the last remaining active Super Administrator account.' });
+      return;
+    }
+  }
+
+  const confirmText = String(body.confirmText || '').trim().toLowerCase();
+  if (body.confirmDelete !== true && confirmText !== target.email.toLowerCase()) {
+    res.status(400).json({
+      error: `Explicit confirmation is required. Enter "${target.email}" or confirm deletion.`,
+    });
+    return;
+  }
+
+  const otherBranchAdmins = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM users u INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.branch_id = ? AND u.id != ? AND u.deleted_at IS NULL
+         AND u.is_active = 1 AND COALESCE(u.account_status, 'Active') = 'Active'
+         AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .get(target.branch_id, adminId).cnt;
+
+  const reassignToUserId = body.reassignToAdminId ? Number(body.reassignToAdminId) : null;
+  let reassignedEmail = null;
+  if (!target.branch_deleted_at && target.branch_id !== 1 && otherBranchAdmins === 0) {
+    if (!reassignToUserId || !Number.isInteger(reassignToUserId) || reassignToUserId === adminId) {
+      res.status(409).json({
+        error: `Administrator "${target.full_name}" is the sole active admin for branch "${target.branch_name}". Reassign branch ownership to another administrator or branch user before deletion.`,
+        requiresReassignment: true,
+        branchId: target.branch_id,
+      });
+      return;
+    }
+    const candidate = db
+      .prepare(`SELECT id, email, full_name FROM users WHERE id = ? AND deleted_at IS NULL AND is_active = 1`)
+      .get(reassignToUserId);
+    if (!candidate) {
+      res.status(404).json({ error: 'Selected replacement administrator was not found or is inactive.' });
+      return;
+    }
+    const branchAdminRole = db.prepare(`SELECT id FROM roles WHERE name = 'Branch Admin'`).get()
+      || db.prepare(`SELECT id FROM roles WHERE name = 'Admin'`).get();
+    db.prepare(`UPDATE users SET branch_id = ?, role_id = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      target.branch_id,
+      branchAdminRole.id,
+      candidate.id
+    );
+    reassignedEmail = candidate.email;
+  }
+
+  const reason = sanitizeReason(body.reason) || 'Permanently deleted by Super Administrator';
+  const suffix = `__deleted_${adminId}_${Date.now()}`;
+  const archivedEmail = `${target.email}${suffix}`;
+  const archivedUser = target.username ? `${target.username}${suffix}` : null;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(
+      adminId
+    );
+    db.prepare(
+      `UPDATE users
+       SET is_active = 0,
+           account_status = 'Deleted',
+           password_hash = NULL,
+           google_sub = NULL,
+           verification_token = NULL,
+           status_reason = ?,
+           email = ?,
+           username = ?,
+           deleted_at = datetime('now'),
+           deleted_by = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(reason, archivedEmail, archivedUser, req.auth.id, adminId);
+
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'SUPER_ADMIN_DELETED_ADMIN',
+      details: {
+        outcome: 'Deleted',
+        actorEmail: req.auth.email,
+        targetAdminId: adminId,
+        targetEmail: target.email,
+        branchId: target.branch_id,
+        reassignedTo: reassignedEmail,
+        reason,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({
+    ok: true,
+    deletedAdminId: adminId,
+    reassignedTo: reassignedEmail,
+    message: `Administrator "${target.full_name}" (${target.email}) permanently removed; audit history preserved.${reassignedEmail ? ` Ownership transferred to ${reassignedEmail}.` : ''}`,
+  });
+}
+
+router.delete('/admins/:id', requireSuperAdmin, handleDeleteAdmin);
+router.post('/admins/:id/delete', requireSuperAdmin, handleDeleteAdmin);
+
 router.get('/branches', (req, res) => {
   const db = getDb();
   const whereClause = isSuperAdminAuth(req.auth) ? 'b.deleted_at IS NULL' : 'b.deleted_at IS NULL AND b.id = ?';
@@ -611,19 +1380,24 @@ router.get('/branches', (req, res) => {
     .prepare(
       `SELECT b.id, b.name, b.code, b.db_connection_name AS dbConnectionName,
               b.db_user AS dbUser, COALESCE(b.is_active, 1) AS isActive,
+              COALESCE(b.status, CASE WHEN COALESCE(b.is_active, 1) = 1 THEN 'Active' ELSE 'Blocked' END) AS status,
+              b.suspended_until AS suspendedUntil, b.status_reason AS statusReason,
+              COALESCE(b.db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(b.api_credentials_revoked, 0) AS apiCredentialsRevoked,
+              COALESCE(b.api_key_version, 1) AS apiKeyVersion,
               COALESCE(b.leakage_threshold, 75.0) AS leakageThreshold,
               CASE WHEN b.server_admin_passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS hasUniquePasscode,
               b.created_at AS createdAt, b.updated_at AS updatedAt,
-              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.is_active = 1) AS userCount,
+              (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.deleted_at IS NULL AND u.is_active = 1) AS userCount,
               (SELECT COUNT(*) FROM branch_datasets bd WHERE bd.branch_id = b.id) AS datasetCount,
               (SELECT COUNT(*) FROM queries q INNER JOIN users u ON u.id = q.user_id WHERE u.branch_id = b.id AND q.deleted_at IS NULL) AS totalQueries,
               (SELECT COUNT(*) FROM queries q INNER JOIN users u ON u.id = q.user_id WHERE u.branch_id = b.id AND q.status = 'Blocked' AND q.deleted_at IS NULL) AS blockedQueries,
               (SELECT COUNT(*) FROM leakage_alerts a INNER JOIN users u ON u.id = a.user_id WHERE u.branch_id = b.id) AS leakageIncidentCount,
               (SELECT u.email FROM users u INNER JOIN roles r ON r.id = u.role_id
-               WHERE u.branch_id = b.id AND r.name IN ('Admin', 'Branch Admin', 'Super Admin')
+               WHERE u.branch_id = b.id AND u.deleted_at IS NULL AND r.name IN ('Admin', 'Branch Admin', 'Super Admin')
                ORDER BY u.id ASC LIMIT 1) AS primaryAdminEmail,
               (SELECT GROUP_CONCAT(u.email, ', ') FROM users u INNER JOIN roles r ON r.id = u.role_id
-               WHERE u.branch_id = b.id AND r.name IN ('Admin', 'Branch Admin', 'Super Admin')) AS adminEmails
+               WHERE u.branch_id = b.id AND u.deleted_at IS NULL AND r.name IN ('Admin', 'Branch Admin', 'Super Admin')) AS adminEmails
        FROM branches b
        WHERE ${whereClause}
        ORDER BY b.id ASC`
@@ -631,7 +1405,75 @@ router.get('/branches', (req, res) => {
     .all(...params);
 
   res.json({
-    branches: rows.map((r) => ({ ...r, isActive: Boolean(r.isActive) })),
+    branches: rows.map((r) => ({
+      ...r,
+      isActive: Boolean(r.isActive),
+      dbAccessEnabled: Boolean(r.dbAccessEnabled),
+      apiCredentialsRevoked: Boolean(r.apiCredentialsRevoked),
+    })),
+  });
+});
+
+router.get('/branches/:id', requireSuperAdmin, (req, res) => {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+  const db = getDb();
+  const branch = db
+    .prepare(
+      `SELECT id, name, code, db_connection_name AS dbConnectionName, db_user AS dbUser,
+              COALESCE(is_active, 1) AS isActive,
+              COALESCE(status, CASE WHEN COALESCE(is_active, 1) = 1 THEN 'Active' ELSE 'Blocked' END) AS status,
+              suspended_until AS suspendedUntil, status_reason AS statusReason,
+              COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked,
+              COALESCE(api_key_version, 1) AS apiKeyVersion,
+              COALESCE(leakage_threshold, 75.0) AS leakageThreshold,
+              created_at AS createdAt, updated_at AS updatedAt
+       FROM branches WHERE id = ? AND deleted_at IS NULL`
+    )
+    .get(branchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  const admins = db
+    .prepare(
+      `SELECT u.id, u.full_name AS fullName, u.email, r.name AS role,
+              COALESCE(u.account_status, CASE WHEN u.is_active = 1 THEN 'Active' ELSE 'Blocked' END) AS accountStatus
+       FROM users u INNER JOIN roles r ON r.id = u.role_id
+       WHERE u.branch_id = ? AND u.deleted_at IS NULL AND r.name IN ('Super Admin', 'Branch Admin', 'Admin')`
+    )
+    .all(branchId);
+  const recentQueries = db
+    .prepare(
+      `SELECT q.id, u.email AS userEmail, q.operation_type AS operationType, q.target_attribute AS targetAttribute,
+              q.status, q.risk_score AS riskScore, q.created_at AS createdAt
+       FROM queries q INNER JOIN users u ON u.id = q.user_id
+       WHERE u.branch_id = ? AND q.deleted_at IS NULL
+       ORDER BY q.id DESC LIMIT 12`
+    )
+    .all(branchId);
+  const backups = db
+    .prepare(
+      `SELECT id, backup_path AS backupPath, checksum_sha256 AS checksumSha256,
+              table_count AS tableCount, row_count AS rowCount, verified, created_at AS createdAt
+       FROM branch_backups WHERE branch_id = ? ORDER BY id DESC LIMIT 10`
+    )
+    .all(branchId);
+
+  res.json({
+    branch: {
+      ...branch,
+      isActive: Boolean(branch.isActive),
+      dbAccessEnabled: Boolean(branch.dbAccessEnabled),
+      apiCredentialsRevoked: Boolean(branch.apiCredentialsRevoked),
+    },
+    admins,
+    recentQueries,
+    backups,
   });
 });
 
@@ -778,9 +1620,15 @@ router.put('/branches/:id', requireSuperAdmin, (req, res) => {
 
   db.prepare(
     `UPDATE branches
-     SET name = ?, is_active = ?, leakage_threshold = ?, updated_at = datetime('now')
+     SET name = ?,
+         is_active = ?,
+         status = CASE WHEN ? = 1 THEN 'Active' ELSE 'Blocked' END,
+         suspended_until = CASE WHEN ? = 1 THEN NULL ELSE suspended_until END,
+         db_access_enabled = CASE WHEN ? = 1 THEN 1 ELSE 0 END,
+         leakage_threshold = ?,
+         updated_at = datetime('now')
      WHERE id = ?`
-  ).run(nextName, nextActive ? 1 : 0, nextThreshold, branchId);
+  ).run(nextName, nextActive ? 1 : 0, nextActive ? 1 : 0, nextActive ? 1 : 0, nextActive ? 1 : 0, nextThreshold, branchId);
 
   if (!nextActive) {
     db.prepare(
@@ -834,7 +1682,7 @@ router.put('/branches/:id', requireSuperAdmin, (req, res) => {
   });
 });
 
-router.post('/branches/:id/block', requireSuperAdmin, (req, res) => {
+function handleBlockBranch(req, res) {
   const branchId = Number(req.params.id);
   if (!Number.isInteger(branchId) || branchId <= 0) {
     res.status(400).json({ error: 'Invalid branch ID.' });
@@ -859,10 +1707,15 @@ router.post('/branches/:id/block', requireSuperAdmin, (req, res) => {
     return;
   }
 
+  const reason = sanitizeReason(req.body?.reason) || 'Blocked by Super Administrator';
   let revokedSessions = 0;
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare(`UPDATE branches SET is_active = 0, updated_at = datetime('now') WHERE id = ?`).run(branchId);
+    db.prepare(
+      `UPDATE branches
+       SET is_active = 0, status = 'Blocked', db_access_enabled = 0, suspended_until = NULL, status_reason = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(reason, branchId);
     const rev = db
       .prepare(
         `UPDATE user_sessions SET revoked_at = datetime('now')
@@ -876,11 +1729,12 @@ router.post('/branches/:id/block', requireSuperAdmin, (req, res) => {
       action: 'ADMIN_BRANCH_BLOCKED',
       details: {
         outcome: 'Blocked',
+        actorEmail: req.auth.email,
         branchId,
         branchName: branch.name,
         branchCode: branch.code,
         revokedSessions,
-        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : null,
+        reason,
         ip: req.ip || 'unknown',
       },
     });
@@ -892,13 +1746,13 @@ router.post('/branches/:id/block', requireSuperAdmin, (req, res) => {
 
   res.json({
     ok: true,
-    branch: { id: branch.id, name: branch.name, code: branch.code, isActive: false },
+    branch: { id: branch.id, name: branch.name, code: branch.code, isActive: false, status: 'Blocked', dbAccessEnabled: false },
     revokedSessions,
-    message: `Branch "${branch.name}" (${branch.code}) blocked. All branch logins and active sessions are suspended.`,
+    message: `Branch "${branch.name}" (${branch.code}) blocked. All user logins, sessions, and app database access disabled; branch data safely preserved.`,
   });
-});
+}
 
-router.post('/branches/:id/unblock', requireSuperAdmin, (req, res) => {
+function handleUnblockBranch(req, res) {
   const branchId = Number(req.params.id);
   if (!Number.isInteger(branchId) || branchId <= 0) {
     res.status(400).json({ error: 'Invalid branch ID.' });
@@ -915,23 +1769,270 @@ router.post('/branches/:id/unblock', requireSuperAdmin, (req, res) => {
     return;
   }
 
-  db.prepare(`UPDATE branches SET is_active = 1, updated_at = datetime('now') WHERE id = ?`).run(branchId);
+  const reason = sanitizeReason(req.body?.reason) || 'Restored by Super Administrator';
+  db.prepare(
+    `UPDATE branches
+     SET is_active = 1, status = 'Active', db_access_enabled = 1, suspended_until = NULL, status_reason = NULL, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(branchId);
   appendAuditLog(db, {
     userId: req.auth.id,
     action: 'ADMIN_BRANCH_UNBLOCKED',
     details: {
       outcome: 'Unblocked',
+      actorEmail: req.auth.email,
       branchId,
       branchName: branch.name,
       branchCode: branch.code,
+      reason,
       ip: req.ip || 'unknown',
     },
   });
 
   res.json({
     ok: true,
-    branch: { id: branch.id, name: branch.name, code: branch.code, isActive: true },
-    message: `Branch "${branch.name}" (${branch.code}) unblocked and reactivated.`,
+    branch: { id: branch.id, name: branch.name, code: branch.code, isActive: true, status: 'Active', dbAccessEnabled: true },
+    message: `Branch "${branch.name}" (${branch.code}) unblocked and restored.`,
+  });
+}
+
+function handleSuspendBranch(req, res) {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+
+  const parsedUntil = parseSuspendUntil(req.body?.durationHours, req.body?.suspendedUntil);
+  if (parsedUntil.error) {
+    res.status(400).json({ error: parsedUntil.error });
+    return;
+  }
+
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  if (branch.id === 1 || branch.code === 'main') {
+    res.status(400).json({ error: 'Main Branch cannot be suspended.' });
+    return;
+  }
+  if (branch.id === req.auth.branchId) {
+    res.status(400).json({ error: 'Cannot suspend your own active session branch.' });
+    return;
+  }
+
+  const reason = sanitizeReason(req.body?.reason) || 'Temporarily suspended by Super Administrator';
+  let revokedSessions = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `UPDATE branches
+       SET is_active = 0, status = 'Suspended', db_access_enabled = 0, suspended_until = ?, status_reason = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(parsedUntil.iso, reason, branchId);
+    const rev = db
+      .prepare(
+        `UPDATE user_sessions SET revoked_at = datetime('now')
+         WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE branch_id = ?)`
+      )
+      .run(branchId);
+    revokedSessions = Number(rev.changes || 0);
+
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'ADMIN_BRANCH_SUSPENDED',
+      details: {
+        outcome: 'Suspended',
+        actorEmail: req.auth.email,
+        branchId,
+        branchName: branch.name,
+        branchCode: branch.code,
+        suspendedUntil: parsedUntil.iso,
+        revokedSessions,
+        reason,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  res.json({
+    ok: true,
+    branch: {
+      id: branch.id,
+      name: branch.name,
+      code: branch.code,
+      isActive: false,
+      status: 'Suspended',
+      suspendedUntil: parsedUntil.iso,
+      dbAccessEnabled: false,
+    },
+    revokedSessions,
+    message: `Branch "${branch.name}" (${branch.code}) suspended until ${new Date(parsedUntil.iso).toLocaleString()}.`,
+  });
+}
+
+function handleToggleBranchDbAccess(req, res) {
+  const branchId = Number(req.params.id);
+  const enabled = req.body?.enabled;
+  if (!Number.isInteger(branchId) || branchId <= 0 || typeof enabled !== 'boolean') {
+    res.status(400).json({ error: 'Valid branch ID and boolean enabled flag are required.' });
+    return;
+  }
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  const reason = sanitizeReason(req.body?.reason) || (enabled ? 'Database access enabled' : 'Database access disabled');
+  db.prepare(`UPDATE branches SET db_access_enabled = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    enabled ? 1 : 0,
+    branchId
+  );
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: enabled ? 'SUPER_ADMIN_BRANCH_DB_ENABLED' : 'SUPER_ADMIN_BRANCH_DB_DISABLED',
+    details: {
+      outcome: enabled ? 'Enabled' : 'Disabled',
+      actorEmail: req.auth.email,
+      branchId,
+      branchCode: branch.code,
+      reason,
+      ip: req.ip || 'unknown',
+    },
+  });
+  res.json({
+    ok: true,
+    branchId,
+    dbAccessEnabled: enabled,
+    message: `Database access ${enabled ? 'enabled' : 'disabled'} for branch "${branch.name}".`,
+  });
+}
+
+router.patch('/branches/:id/block', requireSuperAdmin, handleBlockBranch);
+router.post('/branches/:id/block', requireSuperAdmin, handleBlockBranch);
+router.patch('/branches/:id/unblock', requireSuperAdmin, handleUnblockBranch);
+router.post('/branches/:id/unblock', requireSuperAdmin, handleUnblockBranch);
+router.patch('/branches/:id/suspend', requireSuperAdmin, handleSuspendBranch);
+router.post('/branches/:id/suspend', requireSuperAdmin, handleSuspendBranch);
+router.patch('/branches/:id/db-access', requireSuperAdmin, handleToggleBranchDbAccess);
+router.post('/branches/:id/db-access', requireSuperAdmin, handleToggleBranchDbAccess);
+
+router.post('/branches/:id/revoke-credentials', requireSuperAdmin, (req, res) => {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code, COALESCE(api_key_version, 1) AS apiKeyVersion FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  if (branch.id === 1 || branch.code === 'main') {
+    res.status(400).json({ error: 'Main Branch master API credentials cannot be revoked directly.' });
+    return;
+  }
+  const reason = sanitizeReason(req.body?.reason) || 'API and database credentials revoked by Super Administrator';
+  let revokedSessions = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `UPDATE branches
+       SET api_credentials_revoked = 1,
+           db_credentials_enc = NULL,
+           api_key_version = COALESCE(api_key_version, 1) + 1,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(branchId);
+    const rev = db
+      .prepare(
+        `UPDATE user_sessions SET revoked_at = datetime('now')
+         WHERE revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE branch_id = ?)`
+      )
+      .run(branchId);
+    revokedSessions = Number(rev.changes || 0);
+    appendAuditLog(db, {
+      userId: req.auth.id,
+      action: 'SUPER_ADMIN_BRANCH_CREDENTIALS_REVOKED',
+      details: {
+        outcome: 'Revoked',
+        actorEmail: req.auth.email,
+        branchId,
+        branchCode: branch.code,
+        revokedSessions,
+        reason,
+        ip: req.ip || 'unknown',
+      },
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  res.json({
+    ok: true,
+    branchId,
+    apiCredentialsRevoked: true,
+    revokedSessions,
+    message: `API and database credentials revoked for "${branch.name}" (${revokedSessions} active session(s) cleared).`,
+  });
+});
+
+router.post('/branches/:id/rotate-credentials', requireSuperAdmin, (req, res) => {
+  const branchId = Number(req.params.id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    res.status(400).json({ error: 'Invalid branch ID.' });
+    return;
+  }
+  const db = getDb();
+  const branch = db
+    .prepare(`SELECT id, name, code FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .get(branchId);
+  if (!branch) {
+    res.status(404).json({ error: 'Branch not found.' });
+    return;
+  }
+  const provisioned = provisionBranchStorage(db, branchId, branch.code);
+  db.prepare(
+    `UPDATE branches
+     SET api_credentials_revoked = 0,
+         api_key_version = COALESCE(api_key_version, 1) + 1,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(branchId);
+  appendAuditLog(db, {
+    userId: req.auth.id,
+    action: 'SUPER_ADMIN_BRANCH_CREDENTIALS_ROTATED',
+    details: {
+      outcome: 'Rotated',
+      actorEmail: req.auth.email,
+      branchId,
+      branchCode: branch.code,
+      dbName: provisioned.dbName,
+      ip: req.ip || 'unknown',
+    },
+  });
+  res.json({
+    ok: true,
+    branchId,
+    apiCredentialsRevoked: false,
+    message: `Fresh encrypted database credentials provisioned for "${branch.name}".`,
   });
 });
 
@@ -950,7 +2051,8 @@ function handleDeleteBranch(req, res) {
     return;
   }
 
-  const rawPasscode = String(req.body?.adminPasscode || req.body?.passcode || '').trim();
+  const body = req.body ?? {};
+  const rawPasscode = String(body.adminPasscode || body.passcode || '').trim();
   const db = getDb();
   const branch = db
     .prepare(`SELECT id, name, code, server_admin_passcode_hash FROM branches WHERE id = ? AND deleted_at IS NULL`)
@@ -966,6 +2068,14 @@ function handleDeleteBranch(req, res) {
   }
   if (branch.id === req.auth.branchId) {
     res.status(400).json({ error: 'You cannot delete the branch of your currently active session.' });
+    return;
+  }
+
+  const confirmCode = String(body.confirmBranchCode || '').trim().toLowerCase();
+  if (body.confirmDelete !== true && confirmCode !== branch.code.toLowerCase()) {
+    res.status(400).json({
+      error: `Explicit confirmation is required before deleting branch "${branch.name}".`,
+    });
     return;
   }
 
@@ -986,7 +2096,7 @@ function handleDeleteBranch(req, res) {
   const matchesGoogleEmailConfirm = Boolean(
     !hasLocalPassword &&
       !mainServerCheck.configured &&
-      (req.body?.confirmDelete === true || rawPasscode.toLowerCase() === req.auth.email.toLowerCase())
+      (body.confirmDelete === true || rawPasscode.toLowerCase() === req.auth.email.toLowerCase())
   );
 
   const authorized =
@@ -1001,6 +2111,7 @@ function handleDeleteBranch(req, res) {
       action: 'ADMIN_BRANCH_DELETE_DENIED',
       details: {
         outcome: 'Denied',
+        actorEmail: req.auth.email,
         targetBranchId: branch.id,
         branchCode: branch.code,
         ip: req.ip || 'unknown',
@@ -1013,7 +2124,18 @@ function handleDeleteBranch(req, res) {
     return;
   }
 
+  let backupInfo;
+  try {
+    backupInfo = backupAndDeleteBranchStorage(db, branch, req.auth.id);
+  } catch (backupErr) {
+    res.status(500).json({
+      error: backupErr instanceof Error ? backupErr.message : 'Verified branch backup failed; branch database was not deleted.',
+    });
+    return;
+  }
+
   const archivedCode = `${branch.code}__deleted_${branch.id}_${Date.now()}`;
+  const reason = sanitizeReason(body.reason) || 'Permanently deleted by Super Administrator after verified backup';
   let deactivatedUsers = 0;
 
   db.exec('BEGIN IMMEDIATE');
@@ -1025,7 +2147,7 @@ function handleDeleteBranch(req, res) {
     ).run(branchId);
 
     const userUpdate = db
-      .prepare(`UPDATE users SET is_active = 0, updated_at = datetime('now') WHERE branch_id = ? AND is_active = 1`)
+      .prepare(`UPDATE users SET is_active = 0, account_status = 'Blocked', updated_at = datetime('now') WHERE branch_id = ? AND is_active = 1`)
       .run(branchId);
     deactivatedUsers = Number(userUpdate.changes || 0);
 
@@ -1034,22 +2156,31 @@ function handleDeleteBranch(req, res) {
        SET deleted_at = datetime('now'),
            deleted_by = ?,
            is_active = 0,
+           status = 'Deleted',
+           status_reason = ?,
+           db_access_enabled = 0,
+           api_credentials_revoked = 1,
+           db_credentials_enc = NULL,
            code = ?,
            server_admin_passcode_hash = NULL,
            server_admin_passcode_fp = NULL,
            updated_at = datetime('now')
        WHERE id = ? AND deleted_at IS NULL`
-    ).run(req.auth.id, archivedCode, branchId);
+    ).run(req.auth.id, reason, archivedCode, branchId);
 
     appendAuditLog(db, {
       userId: req.auth.id,
       action: 'ADMIN_BRANCH_DELETED',
       details: {
         outcome: 'Deleted',
+        actorEmail: req.auth.email,
         deletedBranchId: branch.id,
         branchName: branch.name,
         branchCode: branch.code,
         deactivatedUsers,
+        backupFile: backupInfo.backupFile,
+        backupChecksumSha256: backupInfo.checksumSha256,
+        reason,
         ip: req.ip || 'unknown',
       },
     });
@@ -1059,12 +2190,11 @@ function handleDeleteBranch(req, res) {
     throw err;
   }
 
-  closeBranchDataDb(branch.id);
-
   res.json({
     ok: true,
     deletedBranchId: branch.id,
-    message: `Branch "${branch.name}" (${branch.code}) deleted.`,
+    backup: backupInfo,
+    message: `Branch "${branch.name}" (${branch.code}) deleted after verified backup (${backupInfo.backupFile}).`,
   });
 }
 

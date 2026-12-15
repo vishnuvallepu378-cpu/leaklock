@@ -13,7 +13,8 @@ router = APIRouter(prefix="/branch", tags=["Branch Dashboard"])
 @router.get("/dashboard")
 def branch_dashboard(ctx: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     branch = ctx["branch"]
-    tables = list_branch_tables(branch)
+    db_connected = bool(branch.db_access_enabled and not branch.api_credentials_revoked and branch.is_active)
+    tables = list_branch_tables(branch) if db_connected else []
     budget = get_or_init_branch_budget(db, branch.id)
 
     total_queries = db.query(func.count(QueryLog.id)).filter(QueryLog.branch_id == branch.id).scalar() or 0
@@ -40,7 +41,10 @@ def branch_dashboard(ctx: dict = Depends(get_current_user), db: Session = Depend
             "name": branch.name,
             "branch_code": branch.branch_code,
             "db_name": branch.db_name,
-            "connected": True,
+            "connected": db_connected,
+            "status": branch.status,
+            "db_access_enabled": branch.db_access_enabled,
+            "api_credentials_revoked": branch.api_credentials_revoked,
             "is_active": branch.is_active,
             "leakage_threshold": branch.leakage_threshold,
         },
@@ -72,7 +76,8 @@ def branch_dashboard(ctx: dict = Depends(get_current_user), db: Session = Depend
 @router.get("/database-info")
 def branch_database_info(ctx: dict = Depends(get_current_user)):
     branch = ctx["branch"]
-    tables = list_branch_tables(branch)
+    db_connected = bool(branch.db_access_enabled and not branch.api_credentials_revoked and branch.is_active)
+    tables = list_branch_tables(branch) if db_connected else []
     return {
         "branch_id": branch.id,
         "branch_name": branch.name,
@@ -80,7 +85,9 @@ def branch_database_info(ctx: dict = Depends(get_current_user)):
         "db_name": branch.db_name,
         "db_user": branch.db_user,
         "isolated": True,
-        "connected": True,
+        "connected": db_connected,
+        "db_access_enabled": branch.db_access_enabled,
+        "api_credentials_revoked": branch.api_credentials_revoked,
         "table_count": len(tables),
         "tables": tables,
     }

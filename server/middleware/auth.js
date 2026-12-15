@@ -34,8 +34,15 @@ export function requireAuth(req, res, next) {
     .prepare(
       `SELECT s.id AS session_id, s.expires_at, s.revoked_at,
               u.id AS user_id, u.username, u.email, u.full_name, u.is_active,
+              COALESCE(u.account_status, 'Active') AS account_status,
+              u.suspended_until AS user_suspended_until,
+              u.deleted_at AS user_deleted_at,
               u.branch_id, b.name AS branch_name, b.code AS branch_code,
               b.deleted_at AS branch_deleted_at, COALESCE(b.is_active, 1) AS branch_is_active,
+              COALESCE(b.status, 'Active') AS branch_status,
+              b.suspended_until AS branch_suspended_until,
+              COALESCE(b.db_access_enabled, 1) AS db_access_enabled,
+              COALESCE(b.api_credentials_revoked, 0) AS api_credentials_revoked,
               r.name AS role_name
        FROM user_sessions s
        INNER JOIN users u ON u.id = s.user_id
@@ -53,12 +60,26 @@ export function requireAuth(req, res, next) {
     res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
     return;
   }
+  if (row.user_deleted_at || row.account_status === 'Deleted') {
+    res.status(403).json({ error: 'Your administrator account has been permanently removed.' });
+    return;
+  }
   if (row.branch_deleted_at) {
     res.status(403).json({ error: 'This branch has been deleted by an administrator.' });
     return;
   }
-  if (!row.branch_is_active) {
-    res.status(403).json({ error: 'This branch has been blocked by the Main Administrator.' });
+  if (row.branch_status === 'Suspended') {
+    const untilMs = row.branch_suspended_until ? Date.parse(row.branch_suspended_until) : NaN;
+    if (Number.isFinite(untilMs) && untilMs <= Date.now()) {
+      db.prepare(
+        `UPDATE branches SET is_active = 1, status = 'Active', db_access_enabled = 1, suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
+      ).run(row.branch_id);
+    } else {
+      res.status(403).json({ error: 'This branch is temporarily suspended by the Super Administrator.' });
+      return;
+    }
+  } else if (row.branch_status === 'Blocked' || !row.branch_is_active) {
+    res.status(403).json({ error: 'This branch has been blocked by the Super Administrator.' });
     return;
   }
 
@@ -68,8 +89,18 @@ export function requireAuth(req, res, next) {
     res.status(401).json({ error: 'Session expired. Please sign in again.' });
     return;
   }
-  if (!row.is_active) {
-    res.status(403).json({ error: 'Account has been deactivated by an administrator.' });
+  if (row.account_status === 'Suspended') {
+    const untilMs = row.user_suspended_until ? Date.parse(row.user_suspended_until) : NaN;
+    if (Number.isFinite(untilMs) && untilMs <= Date.now()) {
+      db.prepare(
+        `UPDATE users SET is_active = 1, account_status = 'Active', suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
+      ).run(row.user_id);
+    } else {
+      res.status(403).json({ error: 'Your account is temporarily suspended by the Super Administrator.' });
+      return;
+    }
+  } else if (row.account_status === 'Blocked' || !row.is_active) {
+    res.status(403).json({ error: 'Account has been blocked or deactivated by an administrator.' });
     return;
   }
 
@@ -99,13 +130,22 @@ export function resolveTargetBranchId(req, res, db) {
 
   if (raw === undefined || raw === null || String(raw).trim() === '') {
     const own = db
-      .prepare(`SELECT id, name, code, COALESCE(is_active, 1) AS isActive FROM branches WHERE id = ? AND deleted_at IS NULL`)
+      .prepare(
+        `SELECT id, name, code, COALESCE(is_active, 1) AS isActive,
+                COALESCE(status, 'Active') AS status,
+                COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+                COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked
+         FROM branches WHERE id = ? AND deleted_at IS NULL`
+      )
       .get(req.auth.branchId);
     req.targetBranch = own || {
       id: req.auth.branchId,
       name: req.auth.branchName,
       code: req.auth.branchCode,
       isActive: 1,
+      status: 'Active',
+      dbAccessEnabled: 1,
+      apiCredentialsRevoked: 0,
     };
     return req.auth.branchId;
   }
@@ -124,7 +164,13 @@ export function resolveTargetBranchId(req, res, db) {
   }
 
   const branch = db
-    .prepare(`SELECT id, name, code, COALESCE(is_active, 1) AS isActive FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .prepare(
+      `SELECT id, name, code, COALESCE(is_active, 1) AS isActive,
+              COALESCE(status, 'Active') AS status,
+              COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked
+       FROM branches WHERE id = ? AND deleted_at IS NULL`
+    )
     .get(targetId);
 
   if (!branch) {
@@ -134,6 +180,41 @@ export function resolveTargetBranchId(req, res, db) {
 
   req.targetBranch = branch;
   return branch.id;
+}
+
+export function ensureBranchDbAccess(req, res, db, branchId) {
+  const row = db
+    .prepare(
+      `SELECT id, name, COALESCE(is_active, 1) AS isActive,
+              COALESCE(status, 'Active') AS status,
+              COALESCE(db_access_enabled, 1) AS dbAccessEnabled,
+              COALESCE(api_credentials_revoked, 0) AS apiCredentialsRevoked
+       FROM branches WHERE id = ? AND deleted_at IS NULL`
+    )
+    .get(branchId);
+  if (!row) {
+    res.status(404).json({ error: 'Branch database target not found.' });
+    return false;
+  }
+  if (!row.dbAccessEnabled) {
+    res.status(403).json({
+      error: `Database access for "${row.name}" is currently disabled by the Super Administrator.`,
+    });
+    return false;
+  }
+  if (row.apiCredentialsRevoked) {
+    res.status(403).json({
+      error: `API and database credentials for "${row.name}" were revoked by the Super Administrator. Rotate credentials to restore access.`,
+    });
+    return false;
+  }
+  if ((!row.isActive || row.status !== 'Active') && !isSuperAdminAuth(req.auth)) {
+    res.status(403).json({
+      error: `Branch "${row.name}" is currently ${row.status || 'Blocked'}.`,
+    });
+    return false;
+  }
+  return true;
 }
 
 export function requireAdmin(req, res, next) {

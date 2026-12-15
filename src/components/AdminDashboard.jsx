@@ -5,6 +5,7 @@ import {
   Building2,
   Check,
   CheckCircle2,
+  Clock,
   Database,
   Download,
   ExternalLink,
@@ -18,10 +19,20 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  UserCog,
   Users,
   X,
 } from 'lucide-react';
 import { apiFetch, downloadBinaryFile, encodeJsonBody } from '../api/client.js';
+import { SuperAdminAdminsTab } from './SuperAdminAdminsTab.jsx';
+import {
+  ActionReasonModal,
+  AdminDetailModal,
+  BranchDetailModal,
+  CreateAdminModal,
+  DeleteAdminModal,
+  EditAdminModal,
+} from './SuperAdminModals.jsx';
 
 export function AdminDashboard({
   currentUser,
@@ -66,7 +77,18 @@ export function AdminDashboard({
   const [editBranchAdminEmail, setEditBranchAdminEmail] = useState('');
   const [deleteBranchModal, setDeleteBranchModal] = useState(null);
   const [deleteBranchPasscode, setDeleteBranchPasscode] = useState('');
+  const [deleteBranchConfirmCode, setDeleteBranchConfirmCode] = useState('');
+  const [deleteBranchReason, setDeleteBranchReason] = useState('');
   const [showDeleteBranchPasscode, setShowDeleteBranchPasscode] = useState(false);
+
+  const [admins, setAdmins] = useState([]);
+  const [showCreateAdminModal, setShowCreateAdminModal] = useState(false);
+  const [editAdminModal, setEditAdminModal] = useState(null);
+  const [adminDetailModal, setAdminDetailModal] = useState(null);
+  const [deleteAdminModal, setDeleteAdminModal] = useState(null);
+  const [deleteAdminError, setDeleteAdminError] = useState(null);
+  const [branchDetailModal, setBranchDetailModal] = useState(null);
+  const [reasonActionModal, setReasonActionModal] = useState(null);
   const [savingAction, setSavingAction] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -90,6 +112,14 @@ export function AdminDashboard({
       setDbStatus(dbRes.status || null);
       if (dbRes.status?.fileName && dbRes.status.fileName !== ':memory:') {
         setDbFileNameInput(dbRes.status.fileName);
+      }
+      if (ov?.isSuperAdmin) {
+        try {
+          const adminsRes = await apiFetch('/api/admin/admins');
+          setAdmins(adminsRes.admins || []);
+        } catch {
+          setAdmins([]);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load Admin Console.');
@@ -339,20 +369,229 @@ export function AdminDashboard({
     }
   }
 
-  async function handleToggleBlockBranch(branch) {
+  async function handleCreateAdmin(payload) {
     setSavingAction(true);
     setError(null);
     setNotice(null);
-    const endpoint = branch.isActive
-      ? `/api/admin/branches/${branch.id}/block`
-      : `/api/admin/branches/${branch.id}/unblock`;
     try {
-      const res = await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({}) });
+      const res = await apiFetch('/api/admin/admins', {
+        method: 'POST',
+        body: encodeJsonBody(payload),
+      });
+      setNotice(res.message || 'Administrator created.');
+      setShowCreateAdminModal(false);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to create administrator.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleUpdateAdmin(payload) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const { id, ...rest } = payload;
+      const res = await apiFetch(`/api/admin/admins/${id}`, {
+        method: 'PUT',
+        body: encodeJsonBody(rest),
+      });
+      setNotice(res.message || 'Administrator updated.');
+      setEditAdminModal(null);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update administrator.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleViewAdmin(admin) {
+    setSavingAction(true);
+    setError(null);
+    try {
+      const detail = await apiFetch(`/api/admin/admins/${admin.id}`);
+      setAdminDetailModal(detail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load administrator telemetry.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleResetAdminPassword(adminId, newPassword, reason) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/admins/${adminId}/reset-password`, {
+        method: 'POST',
+        body: encodeJsonBody({ newPassword, reason }),
+      });
+      setNotice(res.message);
+      const detail = await apiFetch(`/api/admin/admins/${adminId}`);
+      setAdminDetailModal(detail);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset administrator password.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleRevokeAdminSessions(adminId) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/admins/${adminId}/revoke-sessions`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Revoked by Super Administrator' }),
+      });
+      setNotice(res.message);
+      const detail = await apiFetch(`/api/admin/admins/${adminId}`);
+      setAdminDetailModal(detail);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to revoke administrator sessions.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleUnblockAdmin(admin) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/admins/${admin.id}/unblock`, {
+        method: 'PATCH',
+        body: JSON.stringify({ reason: 'Restored by Super Administrator' }),
+      });
+      setNotice(res.message);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to unblock administrator.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleViewBranch(branch) {
+    setSavingAction(true);
+    setError(null);
+    try {
+      const detail = await apiFetch(`/api/admin/branches/${branch.id}`);
+      setBranchDetailModal(detail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load branch infrastructure details.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleToggleBranchDbAccess(branchId, enabled) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/branches/${branchId}/db-access`, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      });
+      setNotice(res.message);
+      const detail = await apiFetch(`/api/admin/branches/${branchId}`);
+      setBranchDetailModal(detail);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to change branch database access.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleRotateBranchCredentials(branchId) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/branches/${branchId}/rotate-credentials`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setNotice(res.message);
+      const detail = await apiFetch(`/api/admin/branches/${branchId}`);
+      setBranchDetailModal(detail);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rotate branch credentials.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleUnblockBranch(branch) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/branches/${branch.id}/unblock`, {
+        method: 'PATCH',
+        body: JSON.stringify({ reason: 'Restored by Super Administrator' }),
+      });
       setNotice(res.message);
       await loadAll();
       onBranchesChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to change branch block status.');
+      setError(err instanceof Error ? err.message : 'Unable to unblock branch.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleConfirmReasonAction({ reason, durationHours }) {
+    if (!reasonActionModal) return;
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload = reasonActionModal.includeDuration ? { reason, durationHours } : { reason };
+      const res = await apiFetch(reasonActionModal.endpoint, {
+        method: reasonActionModal.method || 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setNotice(res.message);
+      const refreshBranchId = reasonActionModal.refreshBranchDetailId;
+      setReasonActionModal(null);
+      if (refreshBranchId) {
+        const detail = await apiFetch(`/api/admin/branches/${refreshBranchId}`);
+        setBranchDetailModal(detail);
+      }
+      await loadAll();
+      onBranchesChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Governance action failed.');
+    } finally {
+      setSavingAction(false);
+    }
+  }
+
+  async function handleConfirmDeleteAdmin({ adminId, confirmText, reason, reassignToAdminId }) {
+    setSavingAction(true);
+    setDeleteAdminError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/admins/${adminId}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ confirmText, reason, reassignToAdminId }),
+      });
+      setNotice(res.message);
+      setDeleteAdminModal(null);
+      await loadAll();
+    } catch (err) {
+      setDeleteAdminError(err instanceof Error ? err.message : 'Unable to delete administrator.');
     } finally {
       setSavingAction(false);
     }
@@ -365,9 +604,13 @@ export function AdminDashboard({
     setError(null);
     setNotice(null);
     try {
-      const res = await apiFetch(`/api/admin/branches/${deleteBranchModal.id}/delete`, {
-        method: 'POST',
-        body: encodeJsonBody({ adminPasscode: deleteBranchPasscode }),
+      const res = await apiFetch(`/api/admin/branches/${deleteBranchModal.id}`, {
+        method: 'DELETE',
+        body: encodeJsonBody({
+          adminPasscode: deleteBranchPasscode,
+          confirmBranchCode: deleteBranchConfirmCode,
+          reason: deleteBranchReason,
+        }),
       });
       setNotice(res.message || `Branch "${deleteBranchModal.name}" deleted.`);
       if ((activeBranchId ?? currentUser.branchId) === deleteBranchModal.id) {
@@ -375,6 +618,8 @@ export function AdminDashboard({
       }
       setDeleteBranchModal(null);
       setDeleteBranchPasscode('');
+      setDeleteBranchConfirmCode('');
+      setDeleteBranchReason('');
       await loadAll();
       onBranchesChanged?.();
     } catch (err) {
@@ -690,6 +935,20 @@ export function AdminDashboard({
             <Database className="h-3.5 w-3.5" />
             Branches & Database
           </button>
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setTab('admins')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                tab === 'admins'
+                  ? 'bg-[#0B1528] text-white'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <UserCog className="h-3.5 w-3.5" />
+              Branch Administrators
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1235,6 +1494,7 @@ export function AdminDashboard({
                   {filteredBranches.map((b) => {
                     const isMain = b.id === 1 || b.code === 'main';
                     const isCurrent = b.id === currentUser.branchId;
+                    const branchStatus = b.status || (b.isActive ? 'Active' : 'Blocked');
                     return (
                       <tr key={b.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-2.5">
@@ -1248,9 +1508,21 @@ export function AdminDashboard({
                           </p>
                         </td>
                         <td className="px-4 py-2.5">
-                          <span className={b.isActive ? 'font-medium text-emerald-700' : 'font-medium text-rose-700'}>
-                            {b.isActive ? 'Active' : 'Blocked'}
+                          <span
+                            className={`font-medium ${
+                              branchStatus === 'Active'
+                                ? 'text-emerald-700'
+                                : branchStatus === 'Suspended'
+                                  ? 'text-amber-700'
+                                  : 'text-rose-700'
+                            }`}
+                          >
+                            {branchStatus}
                           </span>
+                          <p className="text-[11px] text-slate-500">
+                            {b.dbAccessEnabled === false ? 'DB Disabled' : 'DB Enabled'}
+                            {b.apiCredentialsRevoked ? ' · Creds Revoked' : ''}
+                          </p>
                         </td>
                         <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">
                           <div>{b.dbConnectionName}</div>
@@ -1268,6 +1540,17 @@ export function AdminDashboard({
                         <td className="px-4 py-2.5 text-right">
                           <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                             {isSuperAdmin && (
+                              <button
+                                type="button"
+                                disabled={savingAction}
+                                onClick={() => handleViewBranch(b)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                              >
+                                <Eye className="h-3 w-3" />
+                                View
+                              </button>
+                            )}
+                            {isSuperAdmin && (
                               (activeBranchId ?? currentUser.branchId) === b.id ? (
                                 <span className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-700">
                                   <Check className="h-3 w-3" />
@@ -1281,7 +1564,7 @@ export function AdminDashboard({
                                     onSelectBranch?.(b.id);
                                     setNotice(`Switched active branch access to "${b.name}" (${b.code}).`);
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
+                                  className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50/70 px-2 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-60"
                                 >
                                   <ExternalLink className="h-3 w-3" />
                                   Access
@@ -1293,7 +1576,7 @@ export function AdminDashboard({
                                 type="button"
                                 disabled={savingAction}
                                 onClick={() => openEditBranch(b)}
-                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                               >
                                 <Pencil className="h-3 w-3" />
                                 Edit
@@ -1305,29 +1588,72 @@ export function AdminDashboard({
                               <span className="text-[11px] text-slate-400 px-1">Current</span>
                             ) : isSuperAdmin ? (
                               <>
-                                <button
-                                  type="button"
-                                  disabled={savingAction}
-                                  onClick={() => handleToggleBlockBranch(b)}
-                                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-60 ${
-                                    b.isActive
-                                      ? 'border-amber-200 text-amber-800 hover:bg-amber-50'
-                                      : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                                  }`}
-                                >
-                                  <Ban className="h-3 w-3" />
-                                  {b.isActive ? 'Block' : 'Unblock'}
-                                </button>
+                                {branchStatus === 'Active' ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={savingAction}
+                                      onClick={() =>
+                                        setReasonActionModal({
+                                          title: 'Block Branch Access',
+                                          subtitle: `${b.name} (${b.code})`,
+                                          description:
+                                            'All users in this branch lose access immediately, API requests are rejected, and application DB access is disabled while data stays safely stored.',
+                                          confirmLabel: 'Block Branch',
+                                          tone: 'rose',
+                                          includeDuration: false,
+                                          endpoint: `/api/admin/branches/${b.id}/block`,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+                                    >
+                                      <Ban className="h-3 w-3" />
+                                      Block
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={savingAction}
+                                      onClick={() =>
+                                        setReasonActionModal({
+                                          title: 'Temporarily Suspend Branch',
+                                          subtitle: `${b.name} (${b.code})`,
+                                          description:
+                                            'Suspends all user sessions and disables branch database access until the suspension window ends or you restore the branch.',
+                                          confirmLabel: 'Suspend Branch',
+                                          tone: 'amber',
+                                          includeDuration: true,
+                                          endpoint: `/api/admin/branches/${b.id}/suspend`,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md border border-amber-200 px-2 py-1 text-xs font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-60"
+                                    >
+                                      <Clock className="h-3 w-3" />
+                                      Suspend
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={savingAction}
+                                    onClick={() => handleUnblockBranch(b)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-emerald-200 px-2 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
+                                  >
+                                    <CheckCircle2 className="h-3 w-3" />
+                                    Unblock
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   disabled={savingAction}
                                   onClick={() => {
                                     setError(null);
                                     setDeleteBranchPasscode('');
+                                    setDeleteBranchConfirmCode('');
+                                    setDeleteBranchReason('');
                                     setShowDeleteBranchPasscode(false);
                                     setDeleteBranchModal(b);
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+                                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                   Delete
@@ -1344,6 +1670,47 @@ export function AdminDashboard({
             </div>
           </div>
         </div>
+      )}
+
+      {tab === 'admins' && isSuperAdmin && (
+        <SuperAdminAdminsTab
+          admins={admins}
+          branches={branches}
+          currentUserId={currentUser.id}
+          savingAction={savingAction}
+          onOpenCreateAdmin={() => setShowCreateAdminModal(true)}
+          onViewAdmin={handleViewAdmin}
+          onEditAdmin={(admin) => setEditAdminModal(admin)}
+          onBlockAdmin={(admin) =>
+            setReasonActionModal({
+              title: 'Block Branch Administrator',
+              subtitle: `${admin.fullName} (${admin.email})`,
+              description:
+                'Revokes all active sessions and JWT refresh tokens immediately, prevents login, and rejects protected API calls while keeping the branch database intact.',
+              confirmLabel: 'Block Administrator',
+              tone: 'rose',
+              includeDuration: false,
+              endpoint: `/api/admin/admins/${admin.id}/block`,
+            })
+          }
+          onSuspendAdmin={(admin) =>
+            setReasonActionModal({
+              title: 'Temporarily Suspend Administrator',
+              subtitle: `${admin.fullName} (${admin.email})`,
+              description:
+                'Revokes existing sessions and suspends administrator access for the specified window.',
+              confirmLabel: 'Suspend Administrator',
+              tone: 'amber',
+              includeDuration: true,
+              endpoint: `/api/admin/admins/${admin.id}/suspend`,
+            })
+          }
+          onUnblockAdmin={handleUnblockAdmin}
+          onDeleteAdmin={(admin) => {
+            setDeleteAdminError(null);
+            setDeleteAdminModal(admin);
+          }}
+        />
       )}
 
       {passcodeModalUser && (
@@ -1421,12 +1788,10 @@ export function AdminDashboard({
             <div className="flex items-start justify-between">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900">
-                  Main Admin Authorization — Delete Branch
+                  Super Admin Authorization — Permanently Delete Branch
                 </h3>
                 <p className="text-xs text-slate-500">
-                  {deleteBranchModal.name} ({deleteBranchModal.code})
-                  {(deleteBranchModal.adminEmails || deleteBranchModal.primaryAdminEmail) &&
-                    ` · Admin(s): ${deleteBranchModal.adminEmails || deleteBranchModal.primaryAdminEmail}`}
+                  {deleteBranchModal.name} ({deleteBranchModal.code}) · {deleteBranchModal.dbConnectionName}
                 </p>
               </div>
               <button
@@ -1434,6 +1799,8 @@ export function AdminDashboard({
                 onClick={() => {
                   setDeleteBranchModal(null);
                   setDeleteBranchPasscode('');
+                  setDeleteBranchConfirmCode('');
+                  setDeleteBranchReason('');
                   setError(null);
                 }}
                 className="rounded-md p-1 text-slate-400 hover:bg-slate-100"
@@ -1442,11 +1809,14 @@ export function AdminDashboard({
               </button>
             </div>
 
-            <p className="text-xs leading-relaxed text-slate-600">
-              Main Admins and Super Admins can delete any non-main admin branch. This hides the branch from login and
-              sign-up lists, clears its Server Admin Passcode, revokes active sessions, and deactivates{' '}
-              {deleteBranchModal.userCount ?? 0} user account(s) while preserving the SHA-256 audit ledger.
-            </p>
+            <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 space-y-1">
+              <p className="font-semibold">Destructive Database Lifecycle Warning</p>
+              <p>
+                LeakLock will revoke all branch credentials, create and SHA-256 verify a full JSON backup of{' '}
+                {deleteBranchModal.dbConnectionName}, delete the branch database and user, deactivate{' '}
+                {deleteBranchModal.userCount ?? 0} account(s), and preserve immutable SHA-256 audit records.
+              </p>
+            </div>
 
             {error && (
               <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800">
@@ -1455,10 +1825,24 @@ export function AdminDashboard({
               </div>
             )}
 
-            <form onSubmit={handleDeleteBranch} className="space-y-4">
+            <form onSubmit={handleDeleteBranch} className="space-y-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Main Admin Login Passcode, Main Server Passcode, or Target Branch Passcode
+                  Type <span className="font-mono text-rose-700">{deleteBranchModal.code}</span> to confirm deletion
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={deleteBranchConfirmCode}
+                  onChange={(e) => setDeleteBranchConfirmCode(e.target.value)}
+                  placeholder={deleteBranchModal.code}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-rose-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Main Admin Login Passcode or Server Passcode
                 </label>
                 <div className="relative">
                   <input
@@ -1467,8 +1851,8 @@ export function AdminDashboard({
                     autoComplete="off"
                     value={deleteBranchPasscode}
                     onChange={(e) => setDeleteBranchPasscode(e.target.value)}
-                    placeholder="Enter Main Admin or Branch passcode to confirm"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
+                    placeholder="Enter passcode to authorize deletion"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 pr-9 text-xs text-slate-900 focus:border-rose-500 focus:outline-none"
                   />
                   <button
                     type="button"
@@ -1480,12 +1864,26 @@ export function AdminDashboard({
                 </div>
               </div>
 
-              <div className="flex justify-end gap-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Audit Reason</label>
+                <input
+                  type="text"
+                  required
+                  value={deleteBranchReason}
+                  onChange={(e) => setDeleteBranchReason(e.target.value)}
+                  placeholder="Compliance / decommissioning reason..."
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-rose-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => {
                     setDeleteBranchModal(null);
                     setDeleteBranchPasscode('');
+                    setDeleteBranchConfirmCode('');
+                    setDeleteBranchReason('');
                   }}
                   className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
@@ -1497,7 +1895,7 @@ export function AdminDashboard({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  {savingAction ? 'Deleting...' : 'Confirm Delete Branch'}
+                  {savingAction ? 'Backing up & Deleting...' : 'Backup & Delete Branch'}
                 </button>
               </div>
             </form>
@@ -1598,6 +1996,83 @@ export function AdminDashboard({
             </form>
           </div>
         </div>
+      )}
+      {showCreateAdminModal && (
+        <CreateAdminModal
+          branches={branches}
+          savingAction={savingAction}
+          onClose={() => setShowCreateAdminModal(false)}
+          onSubmit={handleCreateAdmin}
+        />
+      )}
+
+      {editAdminModal && (
+        <EditAdminModal
+          admin={editAdminModal}
+          branches={branches}
+          savingAction={savingAction}
+          onClose={() => setEditAdminModal(null)}
+          onSubmit={handleUpdateAdmin}
+        />
+      )}
+
+      {adminDetailModal && (
+        <AdminDetailModal
+          detail={adminDetailModal}
+          savingAction={savingAction}
+          onClose={() => setAdminDetailModal(null)}
+          onRevokeSessions={handleRevokeAdminSessions}
+          onResetPassword={handleResetAdminPassword}
+        />
+      )}
+
+      {deleteAdminModal && (
+        <DeleteAdminModal
+          admin={deleteAdminModal}
+          candidateAdmins={admins}
+          error={deleteAdminError}
+          savingAction={savingAction}
+          onClose={() => setDeleteAdminModal(null)}
+          onConfirm={handleConfirmDeleteAdmin}
+        />
+      )}
+
+      {branchDetailModal && (
+        <BranchDetailModal
+          detail={branchDetailModal}
+          savingAction={savingAction}
+          onClose={() => setBranchDetailModal(null)}
+          onToggleDbAccess={handleToggleBranchDbAccess}
+          onRotateCredentials={handleRotateBranchCredentials}
+          onRevokeCredentials={(branchId) =>
+            setReasonActionModal({
+              title: 'Revoke Branch API & Database Credentials',
+              subtitle: `${branchDetailModal.branch.name} (${branchDetailModal.branch.code})`,
+              description:
+                'Clears stored encrypted branch database credentials, increments the API key version, and terminates all active sessions for this branch.',
+              confirmLabel: 'Revoke Credentials',
+              tone: 'rose',
+              includeDuration: false,
+              method: 'POST',
+              endpoint: `/api/admin/branches/${branchId}/revoke-credentials`,
+              refreshBranchDetailId: branchId,
+            })
+          }
+        />
+      )}
+
+      {reasonActionModal && (
+        <ActionReasonModal
+          title={reasonActionModal.title}
+          subtitle={reasonActionModal.subtitle}
+          description={reasonActionModal.description}
+          confirmLabel={reasonActionModal.confirmLabel}
+          tone={reasonActionModal.tone}
+          includeDuration={reasonActionModal.includeDuration}
+          savingAction={savingAction}
+          onClose={() => setReasonActionModal(null)}
+          onConfirm={handleConfirmReasonAction}
+        />
       )}
     </div>
   );

@@ -26,6 +26,12 @@ class Branch(Base):
     db_user = Column(String(80), nullable=False)
     db_credentials_enc = Column(Text, nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
+    status = Column(String(20), nullable=False, default="Active")
+    suspended_until = Column(DateTime, nullable=True)
+    status_reason = Column(Text, nullable=True)
+    db_access_enabled = Column(Boolean, nullable=False, default=True)
+    api_credentials_revoked = Column(Boolean, nullable=False, default=False)
+    api_key_version = Column(Integer, nullable=False, default=1)
     leakage_threshold = Column(Float, nullable=False, default=75.0)
     deleted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utcnow)
@@ -46,10 +52,46 @@ class User(Base):
     auth_provider = Column(String(30), nullable=False, default="local")
     google_sub = Column(String(120), unique=True, nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
+    account_status = Column(String(20), nullable=False, default="Active")
+    suspended_until = Column(DateTime, nullable=True)
+    status_reason = Column(Text, nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
+    deleted_by = Column(Integer, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utcnow)
 
     role = relationship("Role")
     branch = relationship("Branch", back_populates="users")
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    jti = Column(String(64), unique=True, nullable=False, index=True)
+    refresh_token_hash = Column(String(128), unique=True, nullable=False, index=True)
+    ip_address = Column(String(64), nullable=False, default="unknown")
+    user_agent = Column(String(255), nullable=False, default="unknown")
+    expires_at = Column(DateTime, nullable=False)
+    refresh_expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+
+
+class BranchBackup(Base):
+    __tablename__ = "branch_backups"
+
+    id = Column(Integer, primary_key=True, index=True)
+    branch_id = Column(Integer, nullable=False, index=True)
+    branch_code = Column(String(40), nullable=False)
+    db_name = Column(String(80), nullable=False)
+    backup_path = Column(String(255), nullable=False)
+    checksum_sha256 = Column(String(64), nullable=False)
+    table_count = Column(Integer, nullable=False, default=0)
+    row_count = Column(Integer, nullable=False, default=0)
+    verified = Column(Boolean, nullable=False, default=True)
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
 
 
 class PrivacyBudget(Base):

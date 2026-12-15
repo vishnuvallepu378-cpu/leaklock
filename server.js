@@ -84,6 +84,7 @@ async function startServer() {
   app.use('/api/privacy', privacyRouter);
   app.use('/api/alerts', alertsRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/admin', adminRouter);
   app.use('/api/branch', branchRouter);
   app.use('/api/database', databaseRouter);
   app.use('/api/reports', reportsRouter);

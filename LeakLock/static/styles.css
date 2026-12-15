@@ -80,6 +80,30 @@ th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: 
 .notice { padding: 10px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 12px; border: 1px solid var(--border); background: #F8FAFC; }
 .notice.err { border-color: #FECDD3; background: #FFF1F2; color: var(--danger); }
 .notice.ok { border-color: #A7F3D0; background: #ECFDF5; color: var(--ok); }
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(11, 21, 40, 0.55);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+.modal-backdrop.open { display: flex; }
+.modal-card {
+  width: 100%;
+  max-width: 560px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 22px;
+  box-shadow: 0 20px 40px rgba(15, 23, 42, 0.25);
+}
+button.sm { padding: 5px 9px; font-size: 11px; }
+button.warn { background: #D97706; color: #FFFFFF; }
 @media (max-width: 768px) {
   .shell { flex-direction: column; }
   .sidebar { width: 100%; flex-direction: row; overflow-x: auto; }

@@ -19,10 +19,27 @@
     </aside>
     <main class="main">
       <div class="header">
-        <h1>Super Admin Multi-Branch Console</h1>
+        <h1>Super Admin Multi-Branch &amp; Governance Console</h1>
         <span id="userLabel" style="font-size:12px; color:#64748B;"></span>
       </div>
+      <div id="globalNotice"></div>
       <div class="grid" id="kpiGrid"></div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+          <h2 style="margin:0; font-size:15px;">Branch Administrators</h2>
+          <button id="openCreateAdminBtn" type="button">+ New Branch Admin</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>Administrator</th><th>Role &amp; Branch</th><th>Status</th><th>Active Sessions · Last Login</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="adminRows"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card">
         <h2 style="margin:0 0 12px; font-size:15px;">Create Isolated Branch</h2>
         <form id="branchForm" class="row">
@@ -31,27 +48,83 @@
           <input id="bThreshold" type="number" value="75" min="10" max="100" style="width:110px;" />
           <button type="submit">Create Branch</button>
         </form>
-        <div id="branchMsg"></div>
       </div>
+
       <div class="card">
         <h2 style="margin:0 0 12px; font-size:15px;">Provisioned Branches</h2>
-        <table>
-          <thead>
-            <tr><th>ID</th><th>Name</th><th>Code</th><th>Admins</th><th>Database</th><th>Status</th><th>Queries / Blocked</th><th>Action</th></tr>
-          </thead>
-          <tbody id="branchRows"></tbody>
-        </table>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>ID</th><th>Branch</th><th>Admins</th><th>Database</th><th>Status · DB Access</th><th>Queries / Blocked</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="branchRows"></tbody>
+          </table>
+        </div>
       </div>
     </main>
   </div>
+
+  <div id="govModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h3 id="modalTitle" style="margin:0; font-size:16px;">Governance Action</h3>
+        <button id="closeModalBtn" type="button" class="secondary sm">Close</button>
+      </div>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
   <script type="module">
     import { apiRequest, createCell, requireSession, setSelectedBranchId, signOut } from '/static/app.js';
+
     document.getElementById('logoutBtn').addEventListener('click', signOut);
+    const modal = document.getElementById('govModal');
+    const modalTitle = document.getElementById('modalTitle');
+    const modalBody = document.getElementById('modalBody');
+    const globalNotice = document.getElementById('globalNotice');
+    document.getElementById('closeModalBtn').addEventListener('click', () => modal.classList.remove('open'));
+
+    function showNotice(text, isErr = false) {
+      globalNotice.innerHTML = '';
+      const div = document.createElement('div');
+      div.className = `notice ${isErr ? 'err' : 'ok'}`;
+      div.textContent = text;
+      globalNotice.appendChild(div);
+    }
+
+    function openModal(title, renderFn) {
+      modalTitle.textContent = title;
+      modalBody.innerHTML = '';
+      renderFn(modalBody);
+      modal.classList.add('open');
+    }
+
+    function mkBtn(label, cls, handler) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = cls ? `${cls} sm` : 'sm';
+      btn.style.marginRight = '4px';
+      btn.style.marginBottom = '4px';
+      btn.textContent = label;
+      btn.onclick = handler;
+      return btn;
+    }
+
     const me = await requireSession();
     if (me) {
       document.getElementById('userLabel').textContent = `${me.full_name} (${me.role})`;
+      let cachedBranches = [];
+      let cachedAdmins = [];
+
       async function loadData() {
-        const [ov, br] = await Promise.all([apiRequest('/admin/overview'), apiRequest('/admin/branches')]);
+        const [ov, br, adm] = await Promise.all([
+          apiRequest('/admin/overview'),
+          apiRequest('/admin/branches'),
+          apiRequest('/admin/admins'),
+        ]);
+        cachedBranches = br.branches || [];
+        cachedAdmins = adm.admins || [];
+
         const grid = document.getElementById('kpiGrid');
         grid.innerHTML = '';
         for (const [label, val] of [
@@ -64,72 +137,552 @@
         ]) {
           const c = document.createElement('div');
           c.className = 'card';
-          c.innerHTML = `<p class="kpi-label"></p><p class="kpi-val"></p>`;
-          c.querySelector('.kpi-label').textContent = label;
-          c.querySelector('.kpi-val').textContent = val;
+          const p1 = document.createElement('p');
+          p1.className = 'kpi-label';
+          p1.textContent = label;
+          const p2 = document.createElement('p');
+          p2.className = 'kpi-val';
+          p2.textContent = val;
+          c.append(p1, p2);
           grid.appendChild(c);
         }
+
+        const adminBody = document.getElementById('adminRows');
+        adminBody.innerHTML = '';
+        for (const a of cachedAdmins) {
+          const tr = document.createElement('tr');
+          const status = a.account_status || (a.is_active ? 'Active' : 'Blocked');
+          tr.append(
+            createCell(`${a.full_name} (${a.email})`),
+            createCell(`${a.role} · ${a.branch_name} (${a.branch_code})`),
+            createCell(status + (a.suspended_until ? ` until ${a.suspended_until.slice(0, 16)}` : '')),
+            createCell(`${a.active_sessions} active · ${a.last_login_at ? a.last_login_at.slice(0, 16) : 'Never'}`)
+          );
+          const td = document.createElement('td');
+          td.append(
+            mkBtn('View', 'secondary', () => viewAdmin(a.id)),
+            mkBtn('Edit', 'secondary', () => editAdminModal(a))
+          );
+          if (a.id !== me.id) {
+            if (status === 'Active') {
+              td.append(
+                mkBtn('Block', 'danger', () => reasonPromptModal(
+                  `Block Admin: ${a.full_name}`,
+                  'Revokes active sessions & JWT refresh tokens immediately while preserving the branch database.',
+                  false,
+                  async (reason) => {
+                    const res = await apiRequest(`/admin/admins/${a.id}/block`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ reason }),
+                    });
+                    showNotice(res.message);
+                    await loadData();
+                  }
+                )),
+                mkBtn('Suspend', 'warn', () => reasonPromptModal(
+                  `Suspend Admin: ${a.full_name}`,
+                  'Revokes sessions and suspends login access for the specified hours.',
+                  true,
+                  async (reason, hours) => {
+                    const res = await apiRequest(`/admin/admins/${a.id}/suspend`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ reason, duration_hours: hours }),
+                    });
+                    showNotice(res.message);
+                    await loadData();
+                  }
+                ))
+              );
+            } else {
+              td.append(
+                mkBtn('Unblock', '', async () => {
+                  const res = await apiRequest(`/admin/admins/${a.id}/unblock`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ reason: 'Unblocked by Super Admin' }),
+                  });
+                  showNotice(res.message);
+                  await loadData();
+                })
+              );
+            }
+            td.append(mkBtn('Delete', 'danger', () => deleteAdminModal(a)));
+          }
+          tr.appendChild(td);
+          adminBody.appendChild(tr);
+        }
+
         const tbody = document.getElementById('branchRows');
         tbody.innerHTML = '';
-        for (const b of br.branches) {
+        for (const b of cachedBranches) {
           const tr = document.createElement('tr');
           const admins = Array.isArray(b.branch_admins) && b.branch_admins.length ? b.branch_admins.join(', ') : 'None';
+          const bStatus = b.status || (b.is_active ? 'Active' : 'Blocked');
           tr.append(
             createCell(b.id),
-            createCell(b.name),
-            createCell(b.branch_code),
+            createCell(`${b.name} (${b.branch_code})`),
             createCell(admins),
             createCell(b.db_name),
-            createCell(b.is_active ? 'Active' : 'Blocked'),
+            createCell(`${bStatus} · DB ${b.db_access_enabled ? 'ON' : 'OFF'}${b.api_credentials_revoked ? ' · Creds Revoked' : ''}`),
             createCell(`${b.total_queries} / ${b.blocked_queries}`)
           );
           const actTd = document.createElement('td');
-          const accessBtn = document.createElement('button');
-          accessBtn.className = 'secondary';
-          accessBtn.style.marginRight = '6px';
-          accessBtn.textContent = 'Access';
-          accessBtn.onclick = () => {
-            setSelectedBranchId(b.id);
-            window.location.href = '/static/branch.html';
-          };
-          actTd.appendChild(accessBtn);
-
+          actTd.append(
+            mkBtn('View', 'secondary', () => viewBranch(b.id)),
+            mkBtn('Access', 'secondary', () => {
+              setSelectedBranchId(b.id);
+              window.location.href = '/static/branch.html';
+            }),
+            mkBtn('Edit', 'secondary', () => editBranchModal(b))
+          );
           if (b.id !== 1 && b.branch_code !== 'main' && b.id !== me.branch_id) {
-            const blkBtn = document.createElement('button');
-            blkBtn.className = 'secondary';
-            blkBtn.style.marginRight = '6px';
-            blkBtn.textContent = b.is_active ? 'Block' : 'Unblock';
-            blkBtn.onclick = async () => {
-              await apiRequest(`/admin/branches/${b.id}/${b.is_active ? 'block' : 'unblock'}`, { method: 'POST' });
-              await loadData();
-            };
-            actTd.appendChild(blkBtn);
-
-            const btn = document.createElement('button');
-            btn.className = 'danger';
-            btn.textContent = 'Delete';
-            btn.onclick = async () => {
-              await apiRequest(`/admin/branches/${b.id}`, { method: 'DELETE' });
-              await loadData();
-            };
-            actTd.appendChild(btn);
+            if (bStatus === 'Active') {
+              actTd.append(
+                mkBtn('Block', 'danger', () => reasonPromptModal(
+                  `Block Branch: ${b.name}`,
+                  'Disables user access, rejects API requests, and blocks DB access while preserving stored data.',
+                  false,
+                  async (reason) => {
+                    const res = await apiRequest(`/admin/branches/${b.id}/block`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ reason }),
+                    });
+                    showNotice(res.message);
+                    await loadData();
+                  }
+                )),
+                mkBtn('Suspend', 'warn', () => reasonPromptModal(
+                  `Suspend Branch: ${b.name}`,
+                  'Temporarily suspends all logins and disables DB access.',
+                  true,
+                  async (reason, hours) => {
+                    const res = await apiRequest(`/admin/branches/${b.id}/suspend`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ reason, duration_hours: hours }),
+                    });
+                    showNotice(res.message);
+                    await loadData();
+                  }
+                ))
+              );
+            } else {
+              actTd.append(
+                mkBtn('Unblock', '', async () => {
+                  const res = await apiRequest(`/admin/branches/${b.id}/unblock`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ reason: 'Restored by Super Admin' }),
+                  });
+                  showNotice(res.message);
+                  await loadData();
+                })
+              );
+            }
+            actTd.append(mkBtn('Delete', 'danger', () => deleteBranchModal(b)));
           }
           tr.appendChild(actTd);
           tbody.appendChild(tr);
         }
       }
+
+      function reasonPromptModal(title, desc, askHours, onConfirm) {
+        openModal(title, (container) => {
+          const p = document.createElement('p');
+          p.style.fontSize = '12px';
+          p.style.color = '#475569';
+          p.textContent = desc;
+          const form = document.createElement('form');
+          let hoursInput = null;
+          if (askHours) {
+            const lblH = document.createElement('label');
+            lblH.style.fontSize = '12px';
+            lblH.textContent = 'Suspension Duration (Hours)';
+            hoursInput = document.createElement('input');
+            hoursInput.type = 'number';
+            hoursInput.min = '1';
+            hoursInput.max = '8760';
+            hoursInput.value = '24';
+            hoursInput.required = true;
+            form.append(lblH, hoursInput);
+          }
+          const lblR = document.createElement('label');
+          lblR.style.fontSize = '12px';
+          lblR.textContent = 'Audit Reason';
+          const reasonInput = document.createElement('input');
+          reasonInput.required = true;
+          reasonInput.placeholder = 'Enter compliance/security reason';
+          const submit = document.createElement('button');
+          submit.type = 'submit';
+          submit.textContent = 'Confirm Action';
+          form.append(lblR, reasonInput, submit);
+          form.onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              await onConfirm(reasonInput.value, hoursInput ? Number(hoursInput.value) : 24);
+              modal.classList.remove('open');
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          container.append(p, form);
+        });
+      }
+
+      async function viewAdmin(adminId) {
+        try {
+          const d = await apiRequest(`/admin/admins/${adminId}`);
+          const a = d.admin;
+          openModal(`Admin Telemetry: ${a.full_name}`, (container) => {
+            const summary = document.createElement('p');
+            summary.style.fontSize = '12px';
+            summary.textContent = `${a.email} · ${a.role} · ${a.branch_name} (${a.account_status}) · DB ${a.db_name}`;
+
+            const revBtn = mkBtn('Revoke All Sessions & Refresh Tokens', 'danger', async () => {
+              const res = await apiRequest(`/admin/admins/${a.id}/revoke-sessions`, { method: 'POST', body: JSON.stringify({}) });
+              showNotice(res.message);
+              await viewAdmin(a.id);
+              await loadData();
+            });
+
+            const pwForm = document.createElement('form');
+            pwForm.style.marginTop = '12px';
+            const pwInput = document.createElement('input');
+            pwInput.type = 'password';
+            pwInput.required = true;
+            pwInput.placeholder = 'Reset password (min 8 chars, A-Z, a-z, 0-9)';
+            const pwBtn = document.createElement('button');
+            pwBtn.type = 'submit';
+            pwBtn.textContent = 'Reset Password';
+            pwForm.append(pwInput, pwBtn);
+            pwForm.onsubmit = async (e) => {
+              e.preventDefault();
+              try {
+                const res = await apiRequest(`/admin/admins/${a.id}/reset-password`, {
+                  method: 'POST',
+                  body: JSON.stringify({ new_password: pwInput.value }),
+                });
+                showNotice(res.message);
+                modal.classList.remove('open');
+                await loadData();
+              } catch (err) {
+                showNotice(err.message, true);
+              }
+            };
+
+            const h4 = document.createElement('h4');
+            h4.style.margin = '14px 0 6px';
+            h4.style.fontSize = '13px';
+            h4.textContent = `Recent Sessions (${d.sessions.length}) & Activity (${d.activity_history.length})`;
+            const list = document.createElement('div');
+            list.style.fontSize = '11px';
+            list.style.fontFamily = 'monospace';
+            for (const s of d.sessions.slice(0, 6)) {
+              const row = document.createElement('div');
+              row.textContent = `[${s.active ? 'ACTIVE' : 'REVOKED/EXPIRED'}] ${s.ip_address} · ${s.created_at}`;
+              list.appendChild(row);
+            }
+            for (const log of d.activity_history.slice(0, 6)) {
+              const row = document.createElement('div');
+              row.textContent = `${log.action} · ${log.timestamp}`;
+              list.appendChild(row);
+            }
+            container.append(summary, revBtn, pwForm, h4, list);
+          });
+        } catch (err) {
+          showNotice(err.message, true);
+        }
+      }
+
+      function editAdminModal(a) {
+        openModal(`Edit Admin: ${a.full_name}`, (container) => {
+          const form = document.createElement('form');
+          const nameIn = document.createElement('input');
+          nameIn.value = a.full_name;
+          nameIn.required = true;
+          const emailIn = document.createElement('input');
+          emailIn.type = 'email';
+          emailIn.value = a.email;
+          emailIn.required = true;
+          const branchSel = document.createElement('select');
+          for (const b of cachedBranches) {
+            const opt = document.createElement('option');
+            opt.value = b.id;
+            opt.textContent = `${b.name} (${b.branch_code})`;
+            if (b.id === a.branch_id) opt.selected = true;
+            branchSel.appendChild(opt);
+          }
+          const roleSel = document.createElement('select');
+          for (const r of ['Branch Admin', 'Admin', 'Super Admin']) {
+            const opt = document.createElement('option');
+            opt.value = r;
+            opt.textContent = r;
+            if (r === a.role) opt.selected = true;
+            roleSel.appendChild(opt);
+          }
+          const sub = document.createElement('button');
+          sub.type = 'submit';
+          sub.textContent = 'Save Changes';
+          form.append(nameIn, emailIn, branchSel, roleSel, sub);
+          form.onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              const res = await apiRequest(`/admin/admins/${a.id}`, {
+                method: 'PUT',
+                body: JSON.stringify({
+                  full_name: nameIn.value,
+                  email: emailIn.value,
+                  branch_id: Number(branchSel.value),
+                  role: roleSel.value,
+                }),
+              });
+              showNotice(res.message);
+              modal.classList.remove('open');
+              await loadData();
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          container.appendChild(form);
+        });
+      }
+
+      function deleteAdminModal(a) {
+        openModal(`Delete Admin: ${a.full_name}`, (container) => {
+          const warn = document.createElement('div');
+          warn.className = 'notice err';
+          warn.textContent = 'Revokes all login sessions, deletes credentials, and preserves immutable audit logs. Sole branch admins require ownership reassignment.';
+          const form = document.createElement('form');
+          const confIn = document.createElement('input');
+          confIn.required = true;
+          confIn.placeholder = `Type ${a.email} to confirm`;
+          const reassSel = document.createElement('select');
+          const emptyOpt = document.createElement('option');
+          emptyOpt.value = '';
+          emptyOpt.textContent = 'Reassign branch ownership (if sole admin)...';
+          reassSel.appendChild(emptyOpt);
+          for (const cand of cachedAdmins.filter((x) => x.id !== a.id && x.account_status === 'Active')) {
+            const opt = document.createElement('option');
+            opt.value = cand.id;
+            opt.textContent = `${cand.full_name} (${cand.email})`;
+            reassSel.appendChild(opt);
+          }
+          const reasonIn = document.createElement('input');
+          reasonIn.required = true;
+          reasonIn.placeholder = 'Audit reason';
+          const btn = document.createElement('button');
+          btn.type = 'submit';
+          btn.className = 'danger';
+          btn.textContent = 'Permanently Delete Administrator';
+          form.append(confIn, reassSel, reasonIn, btn);
+          form.onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              const res = await apiRequest(`/admin/admins/${a.id}`, {
+                method: 'DELETE',
+                body: JSON.stringify({
+                  confirm_text: confIn.value,
+                  reassign_to_admin_id: reassSel.value ? Number(reassSel.value) : null,
+                  reason: reasonIn.value,
+                }),
+              });
+              showNotice(res.message);
+              modal.classList.remove('open');
+              await loadData();
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          container.append(warn, form);
+        });
+      }
+
+      async function viewBranch(branchId) {
+        try {
+          const d = await apiRequest(`/admin/branches/${branchId}`);
+          const b = d.branch;
+          openModal(`Branch Details: ${b.name} (${b.branch_code})`, (container) => {
+            const info = document.createElement('p');
+            info.style.fontSize = '12px';
+            info.textContent = `DB: ${b.db_name} · User: ${b.db_user} · Status: ${b.status} · DB Access: ${b.db_access_enabled ? 'Enabled' : 'Disabled'} · Credentials: ${b.api_credentials_revoked ? 'Revoked' : 'Active'} (v${b.api_key_version})`;
+
+            const dbToggleBtn = mkBtn(b.db_access_enabled ? 'Disable DB Access' : 'Enable DB Access', 'secondary', async () => {
+              const res = await apiRequest(`/admin/branches/${b.id}/db-access`, {
+                method: 'PATCH',
+                body: JSON.stringify({ enabled: !b.db_access_enabled }),
+              });
+              showNotice(res.message);
+              await viewBranch(b.id);
+              await loadData();
+            });
+            container.append(info, dbToggleBtn);
+
+            if (b.id !== 1 && b.branch_code !== 'main') {
+              const credBtn = b.api_credentials_revoked
+                ? mkBtn('Rotate & Restore Credentials', '', async () => {
+                    const res = await apiRequest(`/admin/branches/${b.id}/rotate-credentials`, { method: 'POST' });
+                    showNotice(res.message);
+                    await viewBranch(b.id);
+                    await loadData();
+                  })
+                : mkBtn('Revoke API Credentials', 'danger', async () => {
+                    const res = await apiRequest(`/admin/branches/${b.id}/revoke-credentials`, {
+                      method: 'POST',
+                      body: JSON.stringify({ reason: 'Revoked via Super Admin Console' }),
+                    });
+                    showNotice(res.message);
+                    await viewBranch(b.id);
+                    await loadData();
+                  });
+              container.appendChild(credBtn);
+            }
+          });
+        } catch (err) {
+          showNotice(err.message, true);
+        }
+      }
+
+      function editBranchModal(b) {
+        openModal(`Edit Branch: ${b.name}`, (container) => {
+          const form = document.createElement('form');
+          const nameIn = document.createElement('input');
+          nameIn.value = b.name;
+          nameIn.required = true;
+          const thrIn = document.createElement('input');
+          thrIn.type = 'number';
+          thrIn.min = '10';
+          thrIn.max = '100';
+          thrIn.value = b.leakage_threshold;
+          thrIn.required = true;
+          const sub = document.createElement('button');
+          sub.type = 'submit';
+          sub.textContent = 'Update Branch';
+          form.append(nameIn, thrIn, sub);
+          form.onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              await apiRequest(`/admin/branches/${b.id}`, {
+                method: 'PUT',
+                body: JSON.stringify({ name: nameIn.value, leakage_threshold: Number(thrIn.value) }),
+              });
+              showNotice(`Updated branch '${nameIn.value}'.`);
+              modal.classList.remove('open');
+              await loadData();
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          container.appendChild(form);
+        });
+      }
+
+      function deleteBranchModal(b) {
+        openModal(`Permanently Delete Branch: ${b.name}`, (container) => {
+          const warn = document.createElement('div');
+          warn.className = 'notice err';
+          warn.textContent = `Creates and SHA-256 verifies a backup of ${b.db_name}, revokes credentials, drops the MySQL/SQLite database & DB user, and preserves audit logs.`;
+          const form = document.createElement('form');
+          const confIn = document.createElement('input');
+          confIn.required = true;
+          confIn.placeholder = `Type branch code "${b.branch_code}" to confirm`;
+          const reasonIn = document.createElement('input');
+          reasonIn.required = true;
+          reasonIn.placeholder = 'Audit reason';
+          const btn = document.createElement('button');
+          btn.type = 'submit';
+          btn.className = 'danger';
+          btn.textContent = 'Backup & Permanently Delete Branch';
+          form.append(confIn, reasonIn, btn);
+          form.onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              const res = await apiRequest(`/admin/branches/${b.id}`, {
+                method: 'DELETE',
+                body: JSON.stringify({ confirm_branch_code: confIn.value, reason: reasonIn.value }),
+              });
+              showNotice(res.message);
+              modal.classList.remove('open');
+              await loadData();
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          container.append(warn, form);
+        });
+      }
+
+      document.getElementById('openCreateAdminBtn').addEventListener('click', () => {
+        openModal('Create Branch Administrator', (container) => {
+          const form = document.createElement('form');
+          const nameIn = document.createElement('input');
+          nameIn.placeholder = 'Full Name';
+          nameIn.required = true;
+          const emailIn = document.createElement('input');
+          emailIn.type = 'email';
+          emailIn.placeholder = 'admin@branch.org';
+          emailIn.required = true;
+          const pwIn = document.createElement('input');
+          pwIn.type = 'password';
+          pwIn.placeholder = 'Password (min 8 chars, A-Z, a-z, 0-9)';
+          pwIn.required = true;
+          const bSel = document.createElement('select');
+          for (const b of cachedBranches) {
+            const opt = document.createElement('option');
+            opt.value = b.id;
+            opt.textContent = `${b.name} (${b.branch_code})`;
+            bSel.appendChild(opt);
+          }
+          const rSel = document.createElement('select');
+          for (const r of ['Branch Admin', 'Admin', 'Super Admin']) {
+            const opt = document.createElement('option');
+            opt.value = r;
+            opt.textContent = r;
+            rSel.appendChild(opt);
+          }
+          const sub = document.createElement('button');
+          sub.type = 'submit';
+          sub.textContent = 'Create Administrator';
+          form.append(nameIn, emailIn, pwIn, bSel, rSel, sub);
+          form.onsubmit = async (e) => {
+            e.preventDefault();
+            try {
+              const res = await apiRequest('/admin/admins', {
+                method: 'POST',
+                body: JSON.stringify({
+                  full_name: nameIn.value,
+                  email: emailIn.value,
+                  password: pwIn.value,
+                  branch_id: Number(bSel.value),
+                  role: rSel.value,
+                }),
+              });
+              showNotice(res.message);
+              modal.classList.remove('open');
+              await loadData();
+            } catch (err) {
+              showNotice(err.message, true);
+            }
+          };
+          container.appendChild(form);
+        });
+      });
+
       document.getElementById('branchForm').addEventListener('submit', async (e) => {
         e.preventDefault();
-        await apiRequest('/admin/branches', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: document.getElementById('bName').value,
-            branch_code: document.getElementById('bCode').value,
-            leakage_threshold: Number(document.getElementById('bThreshold').value || 75),
-          }),
-        });
-        await loadData();
+        try {
+          await apiRequest('/admin/branches', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: document.getElementById('bName').value,
+              branch_code: document.getElementById('bCode').value,
+              leakage_threshold: Number(document.getElementById('bThreshold').value || 75),
+            }),
+          });
+          showNotice('Branch created with isolated database.');
+          document.getElementById('branchForm').reset();
+          await loadData();
+        } catch (err) {
+          showNotice(err.message, true);
+        }
       });
+
       await loadData();
     }
   </script>

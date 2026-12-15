@@ -1,16 +1,24 @@
 const TOKEN_KEY = 'leaklock_fastapi_jwt';
+const REFRESH_KEY = 'leaklock_fastapi_refresh';
 const BRANCH_KEY = 'leaklock_fastapi_branch_id';
 
 export function getToken() {
   return sessionStorage.getItem(TOKEN_KEY) || '';
 }
 
-export function setToken(token) {
-  if (token) sessionStorage.setItem(TOKEN_KEY, token);
-  else {
+export function setToken(token, refreshToken = null) {
+  if (token) {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    if (refreshToken) sessionStorage.setItem(REFRESH_KEY, refreshToken);
+  } else {
     sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(REFRESH_KEY);
     sessionStorage.removeItem(BRANCH_KEY);
   }
+}
+
+export function getRefreshToken() {
+  return sessionStorage.getItem(REFRESH_KEY) || '';
 }
 
 export function getSelectedBranchId() {
@@ -38,7 +46,10 @@ export async function apiRequest(path, options = {}) {
   const res = await fetch(path, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `Request failed (${res.status})`);
+    const errMsg = Array.isArray(data.detail)
+      ? data.detail.map((d) => d.msg || String(d)).join('; ')
+      : data.detail || `Request failed (${res.status})`;
+    throw new Error(errMsg);
   }
   return data;
 }
@@ -51,6 +62,19 @@ export async function requireSession(redirect = '/static/login.html') {
   try {
     return await apiRequest('/auth/me');
   } catch {
+    const rt = getRefreshToken();
+    if (rt) {
+      try {
+        const refreshed = await apiRequest('/auth/refresh', {
+          method: 'POST',
+          body: JSON.stringify({ refresh_token: rt }),
+        });
+        setToken(refreshed.access_token, refreshed.refresh_token);
+        return await apiRequest('/auth/me');
+      } catch {
+        // fall through to sign out
+      }
+    }
     setToken(null);
     window.location.href = redirect;
     return null;

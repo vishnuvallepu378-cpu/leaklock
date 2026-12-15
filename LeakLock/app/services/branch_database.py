@@ -1,13 +1,17 @@
 import csv
+from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import quote_plus
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
-from app.models import Branch
+from sqlalchemy.orm import Session
+from app.models import Branch, BranchBackup
 from app.security import decrypt_secret, encrypt_secret, generate_db_password
 
 SAFE_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,47}$")
@@ -62,6 +66,27 @@ def provision_branch_mysql_database(branch_id: int, branch_code: str) -> tuple[s
     return db_name, db_user, encrypted_creds
 
 
+def revoke_branch_mysql_credentials(branch: Branch) -> None:
+    dispose_branch_engine(branch.id)
+    mysql_host = os.getenv("MYSQL_HOST", "127.0.0.1")
+    mysql_port = os.getenv("MYSQL_PORT", "3306")
+    root_user = os.getenv("MYSQL_ROOT_USER", "").strip()
+    root_pass = os.getenv("MYSQL_ROOT_PASSWORD", "").strip()
+
+    if not _is_sqlite_mode() and root_user and branch.db_user:
+        admin_url = f"mysql+pymysql://{quote_plus(root_user)}:{quote_plus(root_pass)}@{mysql_host}:{mysql_port}/?charset=utf8mb4"
+        admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+        try:
+            with admin_engine.connect() as conn:
+                conn.execute(text("REVOKE ALL PRIVILEGES, GRANT OPTION FROM :u@'%'"), {"u": branch.db_user})
+                conn.execute(text("DROP USER IF EXISTS :u@'%'"), {"u": branch.db_user})
+                conn.execute(text("FLUSH PRIVILEGES"))
+        except Exception:
+            pass
+        finally:
+            admin_engine.dispose()
+
+
 def get_branch_engine(branch: Branch) -> Engine:
     if branch.id in _BRANCH_ENGINES:
         return _BRANCH_ENGINES[branch.id]
@@ -71,6 +96,8 @@ def get_branch_engine(branch: Branch) -> Engine:
         url = f"sqlite:///data/branches/{branch.db_name}.db"
         eng = create_engine(url, connect_args={"check_same_thread": False})
     else:
+        if not branch.db_credentials_enc:
+            raise PermissionError("Branch database credentials are revoked or unprovisioned.")
         creds = json.loads(decrypt_secret(branch.db_credentials_enc))
         url = (
             f"mysql+pymysql://{quote_plus(creds['db_user'])}:{quote_plus(creds['db_password'])}"
@@ -86,6 +113,131 @@ def dispose_branch_engine(branch_id: int) -> None:
     eng = _BRANCH_ENGINES.pop(branch_id, None)
     if eng:
         eng.dispose()
+
+
+def backup_and_delete_branch_mysql_database(db: Session, branch: Branch, actor_user_id: int) -> dict[str, Any]:
+    """
+    Create and SHA-256 verify a full JSON export of all branch tables before dropping
+    the isolated branch database and database user.
+    """
+    safe_db_name = validate_identifier(branch.db_name)
+    backups_dir = Path("data/backups").resolve()
+    backups_dir.mkdir(parents=True, exist_ok=True)
+
+    code_slug = re.sub(r"[^a-z0-9_-]+", "-", branch.branch_code.lower()).strip("-") or f"branch-{branch.id}"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    file_name = f"branch_{branch.id}_{code_slug}_{ts}.json"
+    backup_file = (backups_dir / file_name).resolve()
+    if backup_file.parent != backups_dir:
+        raise ValueError("Resolved backup path escapes backup directory.")
+
+    tables_payload: list[dict[str, Any]] = []
+    total_rows = 0
+
+    eng: Engine | None = None
+    owns_temp_eng = False
+    try:
+        if _is_sqlite_mode():
+            sqlite_path = Path("data/branches") / f"{safe_db_name}.db"
+            if sqlite_path.exists():
+                eng = get_branch_engine(branch)
+        else:
+            if branch.db_credentials_enc:
+                eng = get_branch_engine(branch)
+            else:
+                mysql_host = os.getenv("MYSQL_HOST", "127.0.0.1")
+                mysql_port = os.getenv("MYSQL_PORT", "3306")
+                root_user = os.getenv("MYSQL_ROOT_USER", "").strip()
+                root_pass = os.getenv("MYSQL_ROOT_PASSWORD", "").strip()
+                if root_user:
+                    url = f"mysql+pymysql://{quote_plus(root_user)}:{quote_plus(root_pass)}@{mysql_host}:{mysql_port}/{safe_db_name}?charset=utf8mb4"
+                    eng = create_engine(url, pool_pre_ping=True)
+                    owns_temp_eng = True
+
+        if eng is not None:
+            insp = inspect(eng)
+            with eng.connect() as conn:
+                for tname in sorted(insp.get_table_names()):
+                    if tname.startswith("sqlite_"):
+                        continue
+                    cols = [{"name": c["name"], "type": str(c["type"])} for c in insp.get_columns(tname)]
+                    rows = [dict(r._mapping) for r in conn.execute(text(f"SELECT * FROM `{tname}`"))]
+                    total_rows += len(rows)
+                    tables_payload.append({"table_name": tname, "columns": cols, "rows": rows})
+    finally:
+        if owns_temp_eng and eng is not None:
+            eng.dispose()
+
+    snapshot = {
+        "branch": {
+            "id": branch.id,
+            "name": branch.name,
+            "branch_code": branch.branch_code,
+            "db_name": safe_db_name,
+            "db_user": branch.db_user,
+        },
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "table_count": len(tables_payload),
+        "row_count": total_rows,
+        "tables": tables_payload,
+    }
+    raw_bytes = json.dumps(snapshot, indent=2, default=str).encode("utf-8")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    backup_file.write_bytes(raw_bytes)
+
+    verify_digest = hashlib.sha256(backup_file.read_bytes()).hexdigest()
+    if verify_digest != digest:
+        raise RuntimeError("Backup integrity verification failed; branch deletion aborted.")
+
+    rel_path = f"data/backups/{file_name}"
+    db.add(
+        BranchBackup(
+            branch_id=branch.id,
+            branch_code=branch.branch_code,
+            db_name=safe_db_name,
+            backup_path=rel_path,
+            checksum_sha256=digest,
+            table_count=len(tables_payload),
+            row_count=total_rows,
+            verified=True,
+            created_by=actor_user_id,
+        )
+    )
+    db.commit()
+
+    dispose_branch_engine(branch.id)
+
+    if _is_sqlite_mode():
+        branches_dir = Path("data/branches").resolve()
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            target = (branches_dir / f"{safe_db_name}{suffix}").resolve()
+            if target.parent == branches_dir and target.exists():
+                target.unlink()
+    else:
+        mysql_host = os.getenv("MYSQL_HOST", "127.0.0.1")
+        mysql_port = os.getenv("MYSQL_PORT", "3306")
+        root_user = os.getenv("MYSQL_ROOT_USER", "").strip()
+        root_pass = os.getenv("MYSQL_ROOT_PASSWORD", "").strip()
+        if root_user:
+            admin_url = f"mysql+pymysql://{quote_plus(root_user)}:{quote_plus(root_pass)}@{mysql_host}:{mysql_port}/?charset=utf8mb4"
+            admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
+            try:
+                with admin_engine.connect() as conn:
+                    if branch.db_user:
+                        conn.execute(text("REVOKE ALL PRIVILEGES, GRANT OPTION FROM :u@'%'"), {"u": branch.db_user})
+                        conn.execute(text("DROP USER IF EXISTS :u@'%'"), {"u": branch.db_user})
+                    conn.execute(text(f"DROP DATABASE IF EXISTS `{safe_db_name}`"))
+                    conn.execute(text("FLUSH PRIVILEGES"))
+            finally:
+                admin_engine.dispose()
+
+    return {
+        "backup_path": rel_path,
+        "checksum_sha256": digest,
+        "table_count": len(tables_payload),
+        "row_count": total_rows,
+        "verified": True,
+    }
 
 
 def list_branch_tables(branch: Branch) -> list[dict[str, Any]]:

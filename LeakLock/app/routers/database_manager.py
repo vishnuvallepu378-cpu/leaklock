@@ -1,7 +1,7 @@
 import json
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from app.authentication import get_current_user, require_branch_admin
+from app.authentication import ensure_branch_db_access, require_branch_admin_with_db
 from app.database import get_db
 from app.models import BranchDataset
 from app.schemas import CsvUploadRequest, TableCreateRequest
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/database", tags=["Branch Database Manager"])
 
 
 @router.get("/tables")
-def get_tables(ctx: dict = Depends(get_current_user)):
+def get_tables(ctx: dict = Depends(ensure_branch_db_access)):
     tables = list_branch_tables(ctx["branch"])
     return {"branch_id": ctx["branch"].id, "db_name": ctx["branch"].db_name, "tables": tables}
 
@@ -25,7 +25,7 @@ def get_tables(ctx: dict = Depends(get_current_user)):
 @router.post("/tables", status_code=201)
 def create_table(
     payload: TableCreateRequest,
-    ctx: dict = Depends(require_branch_admin),
+    ctx: dict = Depends(require_branch_admin_with_db),
     db: Session = Depends(get_db),
 ):
     cols = [{"name": c.name, "type": c.type} for c in payload.columns]
@@ -57,7 +57,7 @@ def create_table(
 @router.post("/upload", status_code=201)
 def upload_csv_dataset(
     payload: CsvUploadRequest,
-    ctx: dict = Depends(require_branch_admin),
+    ctx: dict = Depends(require_branch_admin_with_db),
     db: Session = Depends(get_db),
 ):
     try:
@@ -101,7 +101,7 @@ def browse_table_records(
     search: str = Query(default=""),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=15, ge=5, le=50),
-    ctx: dict = Depends(get_current_user),
+    ctx: dict = Depends(ensure_branch_db_access),
 ):
     try:
         return fetch_table_records(ctx["branch"], table_name, search=search, page=page, page_size=page_size)

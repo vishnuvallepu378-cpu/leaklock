@@ -234,6 +234,22 @@ function initSchema(db) {
       FOREIGN KEY (resolved_by) REFERENCES users(id) ON DELETE SET NULL
     );
     CREATE INDEX IF NOT EXISTS idx_passcode_req_status ON passcode_reset_requests(status, created_at);
+
+    CREATE TABLE IF NOT EXISTS branch_backups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER NOT NULL,
+      branch_name TEXT NOT NULL,
+      branch_code TEXT NOT NULL,
+      backup_path TEXT NOT NULL,
+      checksum_sha256 TEXT NOT NULL,
+      table_count INTEGER NOT NULL DEFAULT 0,
+      row_count INTEGER NOT NULL DEFAULT 0,
+      verified INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_branch_backups_branch ON branch_backups(branch_id, created_at);
   `);
 
   const userCols = new Set(db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name));
@@ -249,6 +265,26 @@ function initSchema(db) {
   }
   if (!userCols.has('avatar_url')) {
     db.exec(`ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!userCols.has('account_status')) {
+    db.exec(`ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'Active'`);
+  }
+  if (!userCols.has('suspended_until')) {
+    db.exec(`ALTER TABLE users ADD COLUMN suspended_until TEXT`);
+  }
+  if (!userCols.has('status_reason')) {
+    db.exec(`ALTER TABLE users ADD COLUMN status_reason TEXT`);
+  }
+  if (!userCols.has('deleted_at')) {
+    db.exec(`ALTER TABLE users ADD COLUMN deleted_at TEXT`);
+  }
+  if (!userCols.has('deleted_by')) {
+    db.exec(`ALTER TABLE users ADD COLUMN deleted_by INTEGER`);
+  }
+
+  const sessionCols = new Set(db.prepare(`PRAGMA table_info(user_sessions)`).all().map((c) => c.name));
+  if (!sessionCols.has('refresh_token_hash')) {
+    db.exec(`ALTER TABLE user_sessions ADD COLUMN refresh_token_hash TEXT`);
   }
 
   const queryCols = new Set(db.prepare(`PRAGMA table_info(queries)`).all().map((c) => c.name));
@@ -269,6 +305,24 @@ function initSchema(db) {
   }
   if (!branchCols.has('is_active')) {
     db.exec(`ALTER TABLE branches ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!branchCols.has('status')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN status TEXT NOT NULL DEFAULT 'Active'`);
+  }
+  if (!branchCols.has('suspended_until')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN suspended_until TEXT`);
+  }
+  if (!branchCols.has('status_reason')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN status_reason TEXT`);
+  }
+  if (!branchCols.has('db_access_enabled')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN db_access_enabled INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!branchCols.has('api_credentials_revoked')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN api_credentials_revoked INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!branchCols.has('api_key_version')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN api_key_version INTEGER NOT NULL DEFAULT 1`);
   }
   if (!branchCols.has('leakage_threshold')) {
     db.exec(`ALTER TABLE branches ADD COLUMN leakage_threshold REAL NOT NULL DEFAULT 75.0`);
@@ -606,5 +660,82 @@ export function closeBranchDataDb(branchId) {
     }
     branchDbPool.delete(numericId);
   }
+}
+
+export function backupAndDeleteBranchStorage(masterDb, branch, actorUserId) {
+  const numericId = Number(branch.id);
+  const dbPath = getBranchDbPath(numericId);
+  const bDb = getBranchDataDb(numericId);
+
+  const tables = bDb
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`)
+    .all()
+    .map((t) => t.name);
+
+  let totalRows = 0;
+  const exportedTables = {};
+  for (const tbl of tables) {
+    const safeIdent = String(tbl).replace(/"/g, '');
+    const rows = bDb.prepare(`SELECT * FROM "${safeIdent}"`).all();
+    exportedTables[safeIdent] = rows;
+    totalRows += rows.length;
+  }
+
+  const backupPayload = {
+    branchId: numericId,
+    branchName: branch.name,
+    branchCode: branch.code,
+    exportedAt: new Date().toISOString(),
+    tableCount: tables.length,
+    rowCount: totalRows,
+    tables: exportedTables,
+  };
+  const serialized = JSON.stringify(backupPayload, null, 2);
+  const expectedChecksum = crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
+
+  const backupsBase =
+    activeDbPath === ':memory:'
+      ? path.resolve(process.cwd(), 'data', 'backups')
+      : path.resolve(path.dirname(activeDbPath), 'backups');
+  fs.mkdirSync(backupsBase, { recursive: true });
+  const fileName = `leaklock_branch_${numericId}_${Date.now()}.backup.json`;
+  const resolvedBackupPath = path.resolve(backupsBase, fileName);
+  if (!resolvedBackupPath.startsWith(backupsBase + path.sep)) {
+    throw new Error('Invalid backup path.');
+  }
+
+  fs.writeFileSync(resolvedBackupPath, serialized, 'utf8');
+  const readBack = fs.readFileSync(resolvedBackupPath, 'utf8');
+  const actualChecksum = crypto.createHash('sha256').update(readBack, 'utf8').digest('hex');
+  if (actualChecksum !== expectedChecksum) {
+    throw new Error('Branch backup checksum verification failed; aborting database deletion.');
+  }
+
+  masterDb
+    .prepare(
+      `INSERT INTO branch_backups
+       (branch_id, branch_name, branch_code, backup_path, checksum_sha256, table_count, row_count, verified, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
+    )
+    .run(numericId, branch.name, branch.code, fileName, actualChecksum, tables.length, totalRows, actorUserId ?? null);
+
+  closeBranchDataDb(numericId);
+
+  if (dbPath !== ':memory:') {
+    for (const suffix of ['', '-wal', '-shm']) {
+      const targetFile = `${dbPath}${suffix}`;
+      if (fs.existsSync(targetFile)) {
+        fs.unlinkSync(targetFile);
+      }
+    }
+  }
+
+  return {
+    backupFile: fileName,
+    checksumSha256: actualChecksum,
+    tableCount: tables.length,
+    rowCount: totalRows,
+    verified: true,
+  };
 }
 

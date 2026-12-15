@@ -54,17 +54,19 @@ function formatUser(db, userId) {
 function createSession(db, userId, rememberMe, req) {
   const rawToken = generateRandomToken(32);
   const tokenHash = sha256Hex(rawToken);
+  const rawRefresh = generateRandomToken(40);
+  const refreshHash = sha256Hex(rawRefresh);
   const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 12 * 60 * 60 * 1000;
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   const ip = req.ip || 'unknown';
   const ua = String(req.headers['user-agent'] || '').slice(0, 200);
 
   db.prepare(
-    `INSERT INTO user_sessions (user_id, token_hash, remember_me, ip_address, user_agent, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(userId, tokenHash, rememberMe ? 1 : 0, ip, ua, expiresAt);
+    `INSERT INTO user_sessions (user_id, token_hash, refresh_token_hash, remember_me, ip_address, user_agent, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(userId, tokenHash, refreshHash, rememberMe ? 1 : 0, ip, ua, expiresAt);
 
-  return { token: rawToken, expiresAt };
+  return { token: rawToken, refreshToken: rawRefresh, expiresAt };
 }
 
 router.get('/config', (_req, res) => {
@@ -267,12 +269,17 @@ router.post('/login', (req, res) => {
   const db = getDb();
   const user = db
     .prepare(
-      `SELECT id, password_hash, is_active, auth_provider, branch_id
+      `SELECT id, password_hash, is_active, COALESCE(account_status, 'Active') AS account_status,
+              suspended_until, deleted_at, auth_provider, branch_id
        FROM users
        WHERE LOWER(email) = ? OR LOWER(username) = ?`
     )
     .get(identifier, identifier);
 
+  if (user && (user.deleted_at || user.account_status === 'Deleted')) {
+    res.status(403).json({ error: 'This account has been permanently removed by an administrator.' });
+    return;
+  }
   if (user && !user.password_hash && user.auth_provider === 'google') {
     res.status(401).json({ error: 'This account uses Google Sign-In.' });
     return;
@@ -296,15 +303,43 @@ router.post('/login', (req, res) => {
       return;
     }
   }
-  if (!user.is_active) {
-    res.status(403).json({ error: 'Your account has been deactivated. Contact an administrator.' });
+  if (user.account_status === 'Suspended') {
+    const untilMs = user.suspended_until ? Date.parse(user.suspended_until) : NaN;
+    if (Number.isFinite(untilMs) && untilMs <= Date.now()) {
+      db.prepare(
+        `UPDATE users SET is_active = 1, account_status = 'Active', suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
+      ).run(user.id);
+    } else {
+      res.status(403).json({ error: 'Your account is temporarily suspended. Contact the Super Administrator.' });
+      return;
+    }
+  } else if (user.account_status === 'Blocked' || !user.is_active) {
+    res.status(403).json({ error: 'Your account has been blocked or deactivated. Contact an administrator.' });
     return;
   }
   const branchState = db
-    .prepare(`SELECT deleted_at, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ?`)
+    .prepare(
+      `SELECT deleted_at, COALESCE(is_active, 1) AS is_active,
+              COALESCE(status, 'Active') AS status, suspended_until
+       FROM branches WHERE id = ?`
+    )
     .get(user.branch_id);
-  if (!branchState || branchState.deleted_at || !branchState.is_active) {
-    res.status(403).json({ error: 'Your branch is currently inactive or archived. Contact the Super Administrator.' });
+  if (!branchState || branchState.deleted_at) {
+    res.status(403).json({ error: 'Your branch is archived or deleted. Contact the Super Administrator.' });
+    return;
+  }
+  if (branchState.status === 'Suspended') {
+    const untilMs = branchState.suspended_until ? Date.parse(branchState.suspended_until) : NaN;
+    if (Number.isFinite(untilMs) && untilMs <= Date.now()) {
+      db.prepare(
+        `UPDATE branches SET is_active = 1, status = 'Active', db_access_enabled = 1, suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
+      ).run(user.branch_id);
+    } else {
+      res.status(403).json({ error: 'Your branch is temporarily suspended. Contact the Super Administrator.' });
+      return;
+    }
+  } else if (branchState.status === 'Blocked' || !branchState.is_active) {
+    res.status(403).json({ error: 'Your branch has been blocked by the Super Administrator.' });
     return;
   }
 
@@ -317,6 +352,7 @@ router.post('/login', (req, res) => {
 
   res.json({
     token: session.token,
+    refreshToken: session.refreshToken,
     expiresAt: session.expiresAt,
     user: formatUser(db, user.id),
   });
@@ -500,20 +536,27 @@ router.post('/google', async (req, res) => {
   const db = getDb();
   const email = payload.email.toLowerCase();
   const existing = db
-    .prepare(`SELECT id, is_active, branch_id FROM users WHERE google_sub = ? OR LOWER(email) = ?`)
+    .prepare(
+      `SELECT id, is_active, COALESCE(account_status, 'Active') AS account_status, deleted_at, branch_id
+       FROM users WHERE google_sub = ? OR LOWER(email) = ?`
+    )
     .get(payload.sub, email);
 
   let userId;
   if (existing) {
-    if (!existing.is_active) {
-      res.status(403).json({ error: 'Account deactivated by administrator.' });
+    if (existing.deleted_at || existing.account_status === 'Deleted') {
+      res.status(403).json({ error: 'This account has been permanently removed by an administrator.' });
+      return;
+    }
+    if (existing.account_status === 'Blocked' || existing.account_status === 'Suspended' || !existing.is_active) {
+      res.status(403).json({ error: `Account is currently ${existing.account_status || 'deactivated'} by administrator.` });
       return;
     }
     const branchState = db
-      .prepare(`SELECT deleted_at, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ?`)
+      .prepare(`SELECT deleted_at, COALESCE(is_active, 1) AS is_active, COALESCE(status, 'Active') AS status FROM branches WHERE id = ?`)
       .get(existing.branch_id);
-    if (!branchState || branchState.deleted_at || !branchState.is_active) {
-      res.status(403).json({ error: 'Your branch is currently inactive or archived.' });
+    if (!branchState || branchState.deleted_at || !branchState.is_active || branchState.status !== 'Active') {
+      res.status(403).json({ error: 'Your branch is currently blocked, suspended, or archived.' });
       return;
     }
     db.prepare(`UPDATE users SET google_sub = ?, email_verified = 1, updated_at = datetime('now') WHERE id = ?`).run(
@@ -547,8 +590,59 @@ router.post('/google', async (req, res) => {
   const session = createSession(db, userId, false, req);
   res.json({
     token: session.token,
+    refreshToken: session.refreshToken,
     expiresAt: session.expiresAt,
     user: formatUser(db, userId),
+  });
+});
+
+router.post('/refresh', (req, res) => {
+  const refreshToken = String(req.body?.refreshToken || '').trim();
+  if (!refreshToken) {
+    res.status(400).json({ error: 'Refresh token is required.' });
+    return;
+  }
+  const db = getDb();
+  const refreshHash = sha256Hex(refreshToken);
+  const row = db
+    .prepare(
+      `SELECT s.id AS session_id, s.remember_me, s.expires_at, s.revoked_at,
+              u.id AS user_id, u.is_active, COALESCE(u.account_status, 'Active') AS account_status, u.deleted_at,
+              u.branch_id, b.deleted_at AS branch_deleted_at, COALESCE(b.is_active, 1) AS branch_is_active,
+              COALESCE(b.status, 'Active') AS branch_status
+       FROM user_sessions s
+       INNER JOIN users u ON u.id = s.user_id
+       INNER JOIN branches b ON b.id = u.branch_id
+       WHERE s.refresh_token_hash = ?`
+    )
+    .get(refreshHash);
+
+  if (!row || row.revoked_at) {
+    res.status(401).json({ error: 'Refresh token is invalid or has been revoked.' });
+    return;
+  }
+  const expMs = Date.parse(row.expires_at);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+    db.prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE id = ?`).run(row.session_id);
+    res.status(401).json({ error: 'Refresh token expired. Sign in again.' });
+    return;
+  }
+  if (row.deleted_at || row.account_status !== 'Active' || !row.is_active) {
+    res.status(403).json({ error: 'Account access is blocked, suspended, or deleted.' });
+    return;
+  }
+  if (row.branch_deleted_at || !row.branch_is_active || row.branch_status !== 'Active') {
+    res.status(403).json({ error: 'Branch access is blocked, suspended, or deleted.' });
+    return;
+  }
+
+  db.prepare(`UPDATE user_sessions SET revoked_at = datetime('now') WHERE id = ?`).run(row.session_id);
+  const nextSession = createSession(db, row.user_id, Boolean(row.remember_me), req);
+  res.json({
+    token: nextSession.token,
+    refreshToken: nextSession.refreshToken,
+    expiresAt: nextSession.expiresAt,
+    user: formatUser(db, row.user_id),
   });
 });
 

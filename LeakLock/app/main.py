@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 load_dotenv()
 
+from sqlalchemy import inspect, text  # noqa: E402
 from app.database import Base, SessionLocal, engine  # noqa: E402
 from app.models import Branch, PrivacyBudget, Role, User  # noqa: E402
 from app.routers import admin, authentication, branches, database_manager, leakage, queries, reports  # noqa: E402
@@ -18,8 +19,42 @@ from app.services.branch_database import provision_branch_mysql_database  # noqa
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 
+def _ensure_governance_columns():
+    insp = inspect(engine)
+    is_sqlite = str(engine.url).startswith("sqlite")
+    dt_type = "DATETIME"
+    bool_true = "1"
+    bool_false = "0"
+    migrations = {
+        "branches": [
+            ("status", f"VARCHAR(20) NOT NULL DEFAULT 'Active'"),
+            ("suspended_until", f"{dt_type} NULL"),
+            ("status_reason", "TEXT NULL"),
+            ("db_access_enabled", f"{'INTEGER' if is_sqlite else 'TINYINT(1)'} NOT NULL DEFAULT {bool_true}"),
+            ("api_credentials_revoked", f"{'INTEGER' if is_sqlite else 'TINYINT(1)'} NOT NULL DEFAULT {bool_false}"),
+            ("api_key_version", "INT NOT NULL DEFAULT 1" if not is_sqlite else "INTEGER NOT NULL DEFAULT 1"),
+        ],
+        "users": [
+            ("account_status", "VARCHAR(20) NOT NULL DEFAULT 'Active'"),
+            ("suspended_until", f"{dt_type} NULL"),
+            ("status_reason", "TEXT NULL"),
+            ("deleted_at", f"{dt_type} NULL"),
+            ("deleted_by", "INT NULL" if not is_sqlite else "INTEGER NULL"),
+        ],
+    }
+    with engine.begin() as conn:
+        for table, cols in migrations.items():
+            if not insp.has_table(table):
+                continue
+            existing = {c["name"] for c in insp.get_columns(table)}
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE `{table}` ADD COLUMN `{col_name}` {col_def}"))
+
+
 def _bootstrap_master_defaults():
     Base.metadata.create_all(bind=engine)
+    _ensure_governance_columns()
     db = SessionLocal()
     try:
         for name, desc in [

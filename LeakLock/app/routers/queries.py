@@ -2,7 +2,7 @@ import json
 import time
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
-from app.authentication import get_current_user
+from app.authentication import ensure_branch_db_access, get_current_user
 from app.database import get_db
 from app.models import QueryLog
 from app.schemas import QueryExecuteRequest
@@ -22,7 +22,7 @@ router = APIRouter(prefix="/queries", tags=["Query Execution"])
 @router.post("/execute")
 def execute_query(
     payload: QueryExecuteRequest,
-    ctx: dict = Depends(get_current_user),
+    ctx: dict = Depends(ensure_branch_db_access),
     db: Session = Depends(get_db),
 ):
     started = time.perf_counter()
