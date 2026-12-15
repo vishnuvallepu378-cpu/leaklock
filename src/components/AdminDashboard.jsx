@@ -19,6 +19,7 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  UserCheck,
   UserCog,
   Users,
   X,
@@ -159,6 +160,24 @@ export function AdminDashboard({
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update user status.');
+    }
+  }
+
+  async function handleUnblockUserAccount(user) {
+    setSavingAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch(`/api/admin/users/${user.id}/unblock`, {
+        method: 'PATCH',
+        body: JSON.stringify({ reason: 'Restored by Super Administrator' }),
+      });
+      setNotice(res.message || `${user.email} unblocked.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to unblock account.');
+    } finally {
+      setSavingAction(false);
     }
   }
 
@@ -1064,75 +1083,163 @@ export function AdminDashboard({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {overview.users.map((u) => (
-                    <tr key={u.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3">
-                        <p className="font-medium text-slate-900">{u.fullName}</p>
-                        <p className="text-[11px] text-slate-500">
-                          {u.username ? `@${u.username} · ` : ''}
-                          {u.email} · {u.isActive ? 'Active' : 'Deactivated'}
-                        </p>
-                      </td>
-                      <td className="px-4 py-3">
-                        <select
-                          value={u.role}
-                          disabled={u.id === currentUser.id}
-                          onChange={(e) => handleRoleChange(u, e.target.value)}
-                          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 disabled:bg-slate-50"
-                        >
-                          <option value="User">User</option>
-                          <option value="Branch User">Branch User</option>
-                          <option value="Branch Admin">Branch Admin</option>
-                          <option value="Admin">Admin</option>
-                          {isSuperAdmin && <option value="Super Admin">Super Admin</option>}
-                        </select>
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
-                        {(u.usedEpsilon ?? 0).toFixed(2)} / {(u.totalEpsilon ?? 5).toFixed(1)} ε
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
-                        {u.queryCount} · {u.blockedCount}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleGrantEpsilon(u)}
-                            className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  {overview.users.map((u) => {
+                    const accountStatus = u.accountStatus || (u.isActive ? 'Active' : 'Blocked');
+                    const isSelf = u.id === currentUser.id;
+                    const isFellowAdmin =
+                      u.role === 'Super Admin' || u.role === 'Admin' || u.role === 'Branch Admin';
+                    const lockedFromBranchAdmin =
+                      !isSuperAdmin &&
+                      (Boolean(u.blockedBySuperAdmin) ||
+                        u.branchId === 1 ||
+                        (isFellowAdmin && !isSelf));
+
+                    return (
+                      <tr key={u.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3">
+                          <p className="font-medium text-slate-900">{u.fullName}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {u.username ? `@${u.username} · ` : ''}
+                            {u.email} ·{' '}
+                            <span
+                              className={
+                                accountStatus === 'Active' && u.isActive
+                                  ? 'text-emerald-700 font-medium'
+                                  : accountStatus === 'Suspended'
+                                    ? 'text-amber-700 font-medium'
+                                    : 'text-rose-700 font-medium'
+                              }
+                            >
+                              {u.isActive && accountStatus === 'Active' ? 'Active' : accountStatus}
+                            </span>
+                            {u.blockedBySuperAdmin && ' · Blocked by Main Admin'}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <select
+                            value={u.role}
+                            disabled={isSelf || lockedFromBranchAdmin || Boolean(u.blockedBySuperAdmin)}
+                            onChange={(e) => handleRoleChange(u, e.target.value)}
+                            className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 disabled:bg-slate-50 disabled:text-slate-400"
                           >
-                            +2.0 ε
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPasscodeModalUser({
-                                id: u.id,
-                                email: u.email,
-                                name: u.fullName,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                          >
-                            <KeyRound className="h-3 w-3" />
-                            Set Passcode
-                          </button>
-                          {u.id !== currentUser.id && (
+                            <option value="User">User</option>
+                            <option value="Branch User">Branch User</option>
+                            <option value="Branch Admin">Branch Admin</option>
+                            <option value="Admin">Admin</option>
+                            {isSuperAdmin && <option value="Super Admin">Super Admin</option>}
+                          </select>
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
+                          {(u.usedEpsilon ?? 0).toFixed(2)} / {(u.totalEpsilon ?? 5).toFixed(1)} ε
+                        </td>
+                        <td className="px-4 py-3 font-mono tabular-nums text-slate-700">
+                          {u.queryCount} · {u.blockedCount}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              onClick={() => handleToggleActive(u)}
-                              className={`rounded-md border px-2.5 py-1 text-xs font-medium ${
-                                u.isActive
-                                  ? 'border-rose-200 text-rose-700 hover:bg-rose-50'
-                                  : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                              }`}
+                              disabled={lockedFromBranchAdmin || !u.isActive || savingAction}
+                              onClick={() => handleGrantEpsilon(u)}
+                              className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                             >
-                              {u.isActive ? 'Deactivate' : 'Activate'}
+                              +2.0 ε
                             </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                            <button
+                              type="button"
+                              disabled={lockedFromBranchAdmin || !u.isActive || savingAction}
+                              onClick={() =>
+                                setPasscodeModalUser({
+                                  id: u.id,
+                                  email: u.email,
+                                  name: u.fullName,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              Set Passcode
+                            </button>
+                            {!isSelf && isSuperAdmin && (
+                              accountStatus === 'Active' && u.isActive ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={savingAction}
+                                    onClick={() =>
+                                      setReasonActionModal({
+                                        title: 'Block Account Access',
+                                        subtitle: `${u.fullName} (${u.email})`,
+                                        description:
+                                          'Immediately blocks sign-in, Google Sign-In, passcode recovery, and all active sessions until unblocked by the Main Administrator.',
+                                        confirmLabel: 'Block Account',
+                                        tone: 'rose',
+                                        includeDuration: false,
+                                        endpoint: `/api/admin/users/${u.id}/block`,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                                  >
+                                    <Ban className="h-3 w-3" />
+                                    Block
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingAction}
+                                    onClick={() =>
+                                      setReasonActionModal({
+                                        title: 'Suspend Account Access',
+                                        subtitle: `${u.fullName} (${u.email})`,
+                                        description:
+                                          'Revokes existing sessions and suspends account access for the specified window.',
+                                        confirmLabel: 'Suspend Account',
+                                        tone: 'amber',
+                                        includeDuration: true,
+                                        endpoint: `/api/admin/users/${u.id}/suspend`,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md border border-amber-200 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-50"
+                                  >
+                                    <Clock className="h-3 w-3" />
+                                    Suspend
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={savingAction}
+                                  onClick={() => handleUnblockUserAccount(u)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-emerald-200 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                                >
+                                  <UserCheck className="h-3 w-3" />
+                                  Unblock
+                                </button>
+                              )
+                            )}
+                            {!isSelf && !isSuperAdmin && (
+                              <button
+                                type="button"
+                                disabled={lockedFromBranchAdmin || savingAction}
+                                onClick={() => handleToggleActive(u)}
+                                title={
+                                  lockedFromBranchAdmin
+                                    ? 'Restricted to Main Administrator'
+                                    : undefined
+                                }
+                                className={`rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50 ${
+                                  u.isActive
+                                    ? 'border-rose-200 text-rose-700 hover:bg-rose-50'
+                                    : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                                }`}
+                              >
+                                {u.isActive ? 'Deactivate' : 'Activate'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

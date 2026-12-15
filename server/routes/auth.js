@@ -163,14 +163,17 @@ router.post('/register', (req, res) => {
   const db = getDb();
 
   const branch = db
-    .prepare(`SELECT id, code, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ? AND deleted_at IS NULL`)
+    .prepare(
+      `SELECT id, code, COALESCE(is_active, 1) AS is_active, COALESCE(status, 'Active') AS status
+       FROM branches WHERE id = ? AND deleted_at IS NULL`
+    )
     .get(branchId);
   if (!branch) {
     res.status(400).json({ error: 'Selected branch was not found.' });
     return;
   }
-  if (!branch.is_active) {
-    res.status(403).json({ error: 'Selected branch is currently inactive.' });
+  if (!branch.is_active || branch.status !== 'Active') {
+    res.status(403).json({ error: `Selected branch is currently ${branch.status || 'blocked'} by an administrator.` });
     return;
   }
   if (db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email)) {
@@ -307,7 +310,7 @@ router.post('/login', (req, res) => {
     const untilMs = user.suspended_until ? Date.parse(user.suspended_until) : NaN;
     if (Number.isFinite(untilMs) && untilMs <= Date.now()) {
       db.prepare(
-        `UPDATE users SET is_active = 1, account_status = 'Active', suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
+        `UPDATE users SET is_active = 1, account_status = 'Active', blocked_by_super_admin = 0, suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
       ).run(user.id);
     } else {
       res.status(403).json({ error: 'Your account is temporarily suspended. Contact the Super Administrator.' });
@@ -421,10 +424,17 @@ function handleAdminSignup(req, res) {
   } else {
     branchId = Number(body.branchId || 1);
     const branch = db
-      .prepare(`SELECT id, COALESCE(is_active, 1) AS is_active FROM branches WHERE id = ? AND deleted_at IS NULL`)
+      .prepare(
+        `SELECT id, COALESCE(is_active, 1) AS is_active, COALESCE(status, 'Active') AS status
+         FROM branches WHERE id = ? AND deleted_at IS NULL`
+      )
       .get(branchId);
-    if (!branch || !branch.is_active) {
-      res.status(400).json({ error: 'Selected branch was not found or is inactive.' });
+    if (!branch) {
+      res.status(400).json({ error: 'Selected branch was not found.' });
+      return;
+    }
+    if (!branch.is_active || branch.status !== 'Active') {
+      res.status(403).json({ error: `Selected branch is currently ${branch.status || 'blocked'} by an administrator.` });
       return;
     }
     const existingAdminCount = db
@@ -448,7 +458,37 @@ function handleAdminSignup(req, res) {
   }
 
   const adminRole = db.prepare(`SELECT id FROM roles WHERE name = 'Admin'`).get();
-  const existingUser = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
+  const existingUser = db
+    .prepare(
+      `SELECT u.id, u.is_active, COALESCE(u.account_status, 'Active') AS account_status,
+              COALESCE(u.blocked_by_super_admin, 0) AS blocked_by_super_admin, u.deleted_at,
+              u.branch_id, COALESCE(b.is_active, 1) AS branch_active,
+              COALESCE(b.status, 'Active') AS branch_status, b.deleted_at AS branch_deleted_at
+       FROM users u
+       INNER JOIN branches b ON b.id = u.branch_id
+       WHERE LOWER(u.email) = ? OR LOWER(u.username) = ?`
+    )
+    .get(email, username);
+
+  if (existingUser) {
+    if (
+      existingUser.deleted_at ||
+      existingUser.account_status !== 'Active' ||
+      !existingUser.is_active ||
+      existingUser.blocked_by_super_admin
+    ) {
+      res.status(403).json({
+        error: 'This account is blocked, suspended, or removed by an administrator and cannot be reactivated.',
+      });
+      return;
+    }
+    if (existingUser.branch_deleted_at || !existingUser.branch_active || existingUser.branch_status !== 'Active') {
+      res.status(403).json({
+        error: 'The branch associated with this account is blocked, suspended, or deleted.',
+      });
+      return;
+    }
+  }
 
   let adminId;
   const pwHash = hashPassword(password);
@@ -668,8 +708,29 @@ router.post('/request-passcode-reset', (req, res) => {
 
   const db = getDb();
   const user = db
-    .prepare(`SELECT id, email, is_active FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?`)
+    .prepare(
+      `SELECT u.id, u.email, u.is_active, COALESCE(u.account_status, 'Active') AS account_status, u.deleted_at,
+              COALESCE(b.is_active, 1) AS branch_active, COALESCE(b.status, 'Active') AS branch_status, b.deleted_at AS branch_deleted_at
+       FROM users u
+       INNER JOIN branches b ON b.id = u.branch_id
+       WHERE LOWER(u.email) = ? OR LOWER(u.username) = ?`
+    )
     .get(identifier, identifier);
+
+  if (
+    user &&
+    (user.deleted_at ||
+      !user.is_active ||
+      user.account_status !== 'Active' ||
+      user.branch_deleted_at ||
+      !user.branch_active ||
+      user.branch_status !== 'Active')
+  ) {
+    res.status(403).json({
+      error: 'Your account or branch access is currently blocked, suspended, or removed by an administrator.',
+    });
+    return;
+  }
 
   if (user && user.is_active) {
     const recent = db
@@ -725,15 +786,31 @@ router.post('/admin-recover-passcode', (req, res) => {
   const db = getDb();
   const target = db
     .prepare(
-      `SELECT u.id, u.email, u.is_active, u.branch_id, r.name AS role
+      `SELECT u.id, u.email, u.is_active, COALESCE(u.account_status, 'Active') AS account_status, u.deleted_at,
+              u.branch_id, r.name AS role,
+              COALESCE(b.is_active, 1) AS branch_active, COALESCE(b.status, 'Active') AS branch_status, b.deleted_at AS branch_deleted_at
        FROM users u
        INNER JOIN roles r ON r.id = u.role_id
+       INNER JOIN branches b ON b.id = u.branch_id
        WHERE LOWER(u.email) = ? OR LOWER(u.username) = ?`
     )
     .get(identifier, identifier);
 
-  if (!target || !target.is_active) {
+  if (!target) {
     res.status(404).json({ error: 'No active account found for that email address or username.' });
+    return;
+  }
+  if (
+    target.deleted_at ||
+    !target.is_active ||
+    target.account_status !== 'Active' ||
+    target.branch_deleted_at ||
+    !target.branch_active ||
+    target.branch_status !== 'Active'
+  ) {
+    res.status(403).json({
+      error: 'Account or branch access is blocked, suspended, or removed by an administrator.',
+    });
     return;
   }
 

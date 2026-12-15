@@ -49,6 +49,15 @@ export async function apiRequest(path, options = {}) {
     const errMsg = Array.isArray(data.detail)
       ? data.detail.map((d) => d.msg || String(d)).join('; ')
       : data.detail || `Request failed (${res.status})`;
+    if (
+      token &&
+      path !== '/auth/login' &&
+      path !== '/auth/refresh' &&
+      (res.status === 401 || (res.status === 403 && /blocked|suspended|removed|revoked/i.test(errMsg)))
+    ) {
+      setToken(null);
+      window.location.href = `/static/login.html?locked=${encodeURIComponent(errMsg)}`;
+    }
     throw new Error(errMsg);
   }
   return data;

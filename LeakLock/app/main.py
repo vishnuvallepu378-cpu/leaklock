@@ -36,6 +36,7 @@ def _ensure_governance_columns():
         ],
         "users": [
             ("account_status", "VARCHAR(20) NOT NULL DEFAULT 'Active'"),
+            ("blocked_by_super_admin", f"{'INTEGER' if is_sqlite else 'TINYINT(1)'} NOT NULL DEFAULT {bool_false}"),
             ("suspended_until", f"{dt_type} NULL"),
             ("status_reason", "TEXT NULL"),
             ("deleted_at", f"{dt_type} NULL"),

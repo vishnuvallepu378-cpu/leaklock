@@ -41,6 +41,18 @@
       </div>
 
       <div class="card">
+        <h2 style="margin:0 0 12px; font-size:15px;">Registered Users &amp; Branch Analysts</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>User</th><th>Role &amp; Branch</th><th>Status</th><th>Active Sessions</th><th>Actions</th></tr>
+            </thead>
+            <tbody id="userRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
         <h2 style="margin:0 0 12px; font-size:15px;">Create Isolated Branch</h2>
         <form id="branchForm" class="row">
           <input id="bName" required placeholder="Branch Name" style="flex:1; min-width:160px;" />
@@ -117,13 +129,15 @@
       let cachedAdmins = [];
 
       async function loadData() {
-        const [ov, br, adm] = await Promise.all([
+        const [ov, br, adm, usr] = await Promise.all([
           apiRequest('/admin/overview'),
           apiRequest('/admin/branches'),
           apiRequest('/admin/admins'),
+          apiRequest('/admin/users'),
         ]);
         cachedBranches = br.branches || [];
         cachedAdmins = adm.admins || [];
+        const cachedUsers = usr.users || [];
 
         const grid = document.getElementById('kpiGrid');
         grid.innerHTML = '';
@@ -209,6 +223,69 @@
           }
           tr.appendChild(td);
           adminBody.appendChild(tr);
+        }
+
+        const userBody = document.getElementById('userRows');
+        userBody.innerHTML = '';
+        for (const u of cachedUsers) {
+          const tr = document.createElement('tr');
+          const uStatus = u.account_status || (u.is_active ? 'Active' : 'Blocked');
+          tr.append(
+            createCell(`${u.full_name} (${u.email})`),
+            createCell(`${u.role} · ${u.branch_name} (${u.branch_code})`),
+            createCell(
+              uStatus +
+                (u.blocked_by_super_admin && uStatus !== 'Active' ? ' (Main Admin)' : '') +
+                (u.suspended_until ? ` until ${u.suspended_until.slice(0, 16)}` : '')
+            ),
+            createCell(`${u.active_sessions} active`)
+          );
+          const uTd = document.createElement('td');
+          if (u.id !== me.id) {
+            if (uStatus === 'Active') {
+              uTd.append(
+                mkBtn('Block', 'danger', () => reasonPromptModal(
+                  `Block User: ${u.full_name}`,
+                  'Immediately revokes active sessions and blocks sign-in and all protected API routes.',
+                  false,
+                  async (reason) => {
+                    const res = await apiRequest(`/admin/users/${u.id}/block`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ reason }),
+                    });
+                    showNotice(res.message);
+                    await loadData();
+                  }
+                )),
+                mkBtn('Suspend', 'warn', () => reasonPromptModal(
+                  `Suspend User: ${u.full_name}`,
+                  'Revokes sessions and suspends account access for the specified hours.',
+                  true,
+                  async (reason, hours) => {
+                    const res = await apiRequest(`/admin/users/${u.id}/suspend`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({ reason, duration_hours: hours }),
+                    });
+                    showNotice(res.message);
+                    await loadData();
+                  }
+                ))
+              );
+            } else {
+              uTd.append(
+                mkBtn('Unblock', '', async () => {
+                  const res = await apiRequest(`/admin/users/${u.id}/unblock`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ reason: 'Unblocked by Super Admin' }),
+                  });
+                  showNotice(res.message);
+                  await loadData();
+                })
+              );
+            }
+          }
+          tr.appendChild(uTd);
+          userBody.appendChild(tr);
         }
 
         const tbody = document.getElementById('branchRows');

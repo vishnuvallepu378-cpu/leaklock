@@ -61,11 +61,11 @@ export function requireAuth(req, res, next) {
     return;
   }
   if (row.user_deleted_at || row.account_status === 'Deleted') {
-    res.status(403).json({ error: 'Your administrator account has been permanently removed.' });
+    res.status(403).json({ lockedOut: true, error: 'Your administrator or user account has been permanently removed.' });
     return;
   }
   if (row.branch_deleted_at) {
-    res.status(403).json({ error: 'This branch has been deleted by an administrator.' });
+    res.status(403).json({ lockedOut: true, error: 'This branch has been deleted by an administrator.' });
     return;
   }
   if (row.branch_status === 'Suspended') {
@@ -75,11 +75,11 @@ export function requireAuth(req, res, next) {
         `UPDATE branches SET is_active = 1, status = 'Active', db_access_enabled = 1, suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
       ).run(row.branch_id);
     } else {
-      res.status(403).json({ error: 'This branch is temporarily suspended by the Super Administrator.' });
+      res.status(403).json({ lockedOut: true, error: 'This branch is temporarily suspended by the Main Administrator.' });
       return;
     }
   } else if (row.branch_status === 'Blocked' || !row.branch_is_active) {
-    res.status(403).json({ error: 'This branch has been blocked by the Super Administrator.' });
+    res.status(403).json({ lockedOut: true, error: 'This branch has been blocked by the Main Administrator.' });
     return;
   }
 
@@ -93,14 +93,14 @@ export function requireAuth(req, res, next) {
     const untilMs = row.user_suspended_until ? Date.parse(row.user_suspended_until) : NaN;
     if (Number.isFinite(untilMs) && untilMs <= Date.now()) {
       db.prepare(
-        `UPDATE users SET is_active = 1, account_status = 'Active', suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
+        `UPDATE users SET is_active = 1, account_status = 'Active', blocked_by_super_admin = 0, suspended_until = NULL, status_reason = NULL, updated_at = datetime('now') WHERE id = ?`
       ).run(row.user_id);
     } else {
-      res.status(403).json({ error: 'Your account is temporarily suspended by the Super Administrator.' });
+      res.status(403).json({ lockedOut: true, error: 'Your account is temporarily suspended by the Main Administrator.' });
       return;
     }
   } else if (row.account_status === 'Blocked' || !row.is_active) {
-    res.status(403).json({ error: 'Account has been blocked or deactivated by an administrator.' });
+    res.status(403).json({ lockedOut: true, error: 'Your account has been blocked or deactivated by an administrator.' });
     return;
   }
 

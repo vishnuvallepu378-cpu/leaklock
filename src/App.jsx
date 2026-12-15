@@ -23,6 +23,7 @@ export default function App() {
   const [summary, setSummary] = useState(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [verificationNotice, setVerificationNotice] = useState(null);
+  const [sessionEndedError, setSessionEndedError] = useState(null);
 
   const loadBranches = useCallback(async (currentUser) => {
     const targetUser = currentUser || user;
@@ -57,6 +58,23 @@ export default function App() {
     }
   }, [user, loadSummary, loadBranches]);
 
+  useEffect(() => {
+    const handleSessionEnded = (event) => {
+      setAuthToken(null);
+      setTargetBranchId(null);
+      setActiveBranchId(null);
+      setBranches([]);
+      setUser(null);
+      setSummary(null);
+      setVerificationNotice(null);
+      setSessionEndedError(
+        event?.detail?.message || 'Your account or branch access has been blocked.'
+      );
+    };
+    window.addEventListener('leaklock:session-ended', handleSessionEnded);
+    return () => window.removeEventListener('leaklock:session-ended', handleSessionEnded);
+  }, []);
+
   const handleSelectBranch = useCallback((branchId) => {
     const num = Number(branchId);
     if (!Number.isInteger(num) || num <= 0) return;
@@ -71,6 +89,7 @@ export default function App() {
     setUser(nextUser);
     setActiveTab('dashboard');
     setVerificationNotice(notice || null);
+    setSessionEndedError(null);
   }, []);
 
   async function handleLogout() {
@@ -86,10 +105,11 @@ export default function App() {
     setUser(null);
     setSummary(null);
     setVerificationNotice(null);
+    setSessionEndedError(null);
   }
 
   if (!user) {
-    return <AuthViews onAuthenticated={handleAuthenticated} />;
+    return <AuthViews onAuthenticated={handleAuthenticated} initialError={sessionEndedError} />;
   }
 
   const remainingEpsilon = summary?.kpis.remainingEpsilon ?? 5.0;

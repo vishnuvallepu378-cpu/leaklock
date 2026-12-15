@@ -117,6 +117,7 @@ def enforce_user_account_active(db: Session, user: User) -> None:
         if until and now >= until:
             user.account_status = "Active"
             user.is_active = True
+            user.blocked_by_super_admin = False
             user.suspended_until = None
             user.status_reason = None
             db.commit()
@@ -127,11 +128,11 @@ def enforce_user_account_active(db: Session, user: User) -> None:
                 detail=f"Account temporarily suspended until {until_txt}.",
             )
 
-    if not user.is_active or user.account_status == "Blocked":
+    if not user.is_active or user.account_status == "Blocked" or user.blocked_by_super_admin:
         reason_suffix = f" ({user.status_reason})" if user.status_reason else ""
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Account is blocked by Super Administrator{reason_suffix}.",
+            detail=f"Account is blocked by Main/Super Administrator{reason_suffix}.",
         )
 
 

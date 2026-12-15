@@ -11,7 +11,7 @@ import {
 import { apiFetch, encodeJsonBody, setAuthToken } from '../api/client.js';
 import emblemImg from '../assets/images/leak_lock_emblem_1797061078198.jpg';
 
-export function AuthViews({ onAuthenticated }) {
+export function AuthViews({ onAuthenticated, initialError = null }) {
   const [mode, setMode] = useState('login');
   const [forgotTab, setForgotTab] = useState('request');
   const [config, setConfig] = useState(null);
@@ -33,10 +33,17 @@ export function AuthViews({ onAuthenticated }) {
   const [resetReason, setResetReason] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState(null);
+  const [error, setError] = useState(initialError);
   const [successMsg, setSuccessMsg] = useState(null);
 
   const googleBtnRef = useRef(null);
+
+  useEffect(() => {
+    if (initialError) {
+      setError(initialError);
+      setMode('login');
+    }
+  }, [initialError]);
 
   useEffect(() => {
     let active = true;

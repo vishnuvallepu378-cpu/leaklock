@@ -53,6 +53,7 @@ class User(Base):
     google_sub = Column(String(120), unique=True, nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
     account_status = Column(String(20), nullable=False, default="Active")
+    blocked_by_super_admin = Column(Boolean, nullable=False, default=False)
     suspended_until = Column(DateTime, nullable=True)
     status_reason = Column(Text, nullable=True)
     deleted_at = Column(DateTime, nullable=True)

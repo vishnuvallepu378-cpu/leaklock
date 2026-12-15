@@ -281,6 +281,9 @@ function initSchema(db) {
   if (!userCols.has('deleted_by')) {
     db.exec(`ALTER TABLE users ADD COLUMN deleted_by INTEGER`);
   }
+  if (!userCols.has('blocked_by_super_admin')) {
+    db.exec(`ALTER TABLE users ADD COLUMN blocked_by_super_admin INTEGER NOT NULL DEFAULT 0`);
+  }
 
   const sessionCols = new Set(db.prepare(`PRAGMA table_info(user_sessions)`).all().map((c) => c.name));
   if (!sessionCols.has('refresh_token_hash')) {

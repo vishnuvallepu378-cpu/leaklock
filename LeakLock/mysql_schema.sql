@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS users (
   google_sub VARCHAR(120) NULL UNIQUE,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
   account_status VARCHAR(20) NOT NULL DEFAULT 'Active',
+  blocked_by_super_admin TINYINT(1) NOT NULL DEFAULT 0,
   suspended_until DATETIME NULL,
   status_reason TEXT NULL,
   deleted_at DATETIME NULL,

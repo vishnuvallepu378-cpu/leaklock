@@ -164,6 +164,7 @@ def list_admins(ctx: dict = Depends(require_super_admin), db: Session = Depends(
                 "auth_provider": u.auth_provider,
                 "is_active": u.is_active,
                 "account_status": u.account_status or ("Active" if u.is_active else "Blocked"),
+                "blocked_by_super_admin": bool(u.blocked_by_super_admin),
                 "suspended_until": to_utc(u.suspended_until).isoformat() if u.suspended_until else None,
                 "status_reason": u.status_reason,
                 "active_sessions": int(active_sessions),
@@ -172,6 +173,46 @@ def list_admins(ctx: dict = Depends(require_super_admin), db: Session = Depends(
             }
         )
     return {"admins": items}
+
+
+@router.get("/users")
+def list_users(ctx: dict = Depends(require_super_admin), db: Session = Depends(get_db)):
+    rows = (
+        db.query(User, Role, Branch)
+        .join(Role, User.role_id == Role.id)
+        .join(Branch, User.branch_id == Branch.id)
+        .filter(User.deleted_at.is_(None), User.account_status != "Deleted")
+        .order_by(User.id.asc())
+        .all()
+    )
+    now = datetime.now(timezone.utc)
+    items = []
+    for u, r, b in rows:
+        active_sessions = (
+            db.query(func.count(UserSession.id))
+            .filter(UserSession.user_id == u.id, UserSession.revoked_at.is_(None), UserSession.expires_at > now)
+            .scalar()
+            or 0
+        )
+        items.append(
+            {
+                "id": u.id,
+                "full_name": u.full_name,
+                "email": u.email,
+                "role": r.name,
+                "branch_id": b.id,
+                "branch_name": b.name,
+                "branch_code": b.branch_code,
+                "is_active": u.is_active,
+                "account_status": u.account_status or ("Active" if u.is_active else "Blocked"),
+                "blocked_by_super_admin": bool(u.blocked_by_super_admin),
+                "suspended_until": to_utc(u.suspended_until).isoformat() if u.suspended_until else None,
+                "status_reason": u.status_reason,
+                "active_sessions": int(active_sessions),
+                "created_at": to_utc(u.created_at).isoformat() if u.created_at else None,
+            }
+        )
+    return {"users": items}
 
 
 @router.post("/admins", status_code=201)
@@ -293,6 +334,7 @@ def get_admin_detail(admin_id: int, ctx: dict = Depends(require_super_admin), db
             "auth_provider": u.auth_provider,
             "is_active": u.is_active,
             "account_status": u.account_status or ("Active" if u.is_active else "Blocked"),
+            "blocked_by_super_admin": bool(u.blocked_by_super_admin),
             "suspended_until": to_utc(u.suspended_until).isoformat() if u.suspended_until else None,
             "status_reason": u.status_reason,
             "created_at": to_utc(u.created_at).isoformat() if u.created_at else None,
@@ -369,33 +411,33 @@ def update_admin(
     return {"ok": True, "message": f"Administrator '{target.full_name}' updated."}
 
 
-@router.patch("/admins/{admin_id}/block")
-@router.post("/admins/{admin_id}/block")
-def block_admin(
-    admin_id: int,
+def _block_target_account(
+    db: Session,
+    ctx: dict,
     request: Request,
-    payload: StatusReasonRequest = Body(default_factory=StatusReasonRequest),
-    ctx: dict = Depends(require_super_admin),
-    db: Session = Depends(get_db),
+    target_id: int,
+    reason_raw: Optional[str],
+    require_admin_role: bool,
 ):
-    if admin_id == ctx["user"].id:
+    if target_id == ctx["user"].id:
         raise HTTPException(status_code=400, detail="You cannot block your own active administrator account.")
 
-    target = (
-        db.query(User)
-        .join(Role, User.role_id == Role.id)
-        .filter(User.id == admin_id, User.deleted_at.is_(None), Role.name.in_(ADMIN_ROLE_NAMES))
-        .first()
-    )
+    q = db.query(User).join(Role, User.role_id == Role.id).filter(User.id == target_id, User.deleted_at.is_(None))
+    if require_admin_role:
+        q = q.filter(Role.name.in_(ADMIN_ROLE_NAMES))
+    target = q.first()
     if not target:
-        raise HTTPException(status_code=404, detail="Administrator not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Administrator not found." if require_admin_role else "User account not found.",
+        )
 
     if target.role.name == "Super Admin" or target.branch_id == 1:
         remaining = (
             db.query(func.count(User.id))
             .join(Role, User.role_id == Role.id)
             .filter(
-                User.id != admin_id,
+                User.id != target_id,
                 User.deleted_at.is_(None),
                 User.is_active.is_(True),
                 User.account_status == "Active",
@@ -407,20 +449,21 @@ def block_admin(
         if remaining == 0:
             raise HTTPException(status_code=400, detail="Cannot block the last remaining active Super Administrator.")
 
-    reason = _clean_reason(payload.reason, "Blocked by Super Administrator")
+    reason = _clean_reason(reason_raw, "Blocked by Super Administrator")
     target.is_active = False
     target.account_status = "Blocked"
+    target.blocked_by_super_admin = True
     target.suspended_until = None
     target.status_reason = reason
-    revoked = _revoke_user_sessions(db, admin_id)
+    revoked = _revoke_user_sessions(db, target_id)
     db.commit()
 
     append_audit_log(
         db,
-        "SUPER_ADMIN_BLOCKED_ADMIN",
+        "SUPER_ADMIN_BLOCKED_ADMIN" if require_admin_role else "SUPER_ADMIN_BLOCKED_USER",
         {
             "actor_email": ctx["user"].email,
-            "target_admin_id": admin_id,
+            "target_admin_id" if require_admin_role else "target_user_id": target_id,
             "target_email": target.email,
             "revoked_sessions": revoked,
             "reason": reason,
@@ -429,13 +472,135 @@ def block_admin(
         branch_id=target.branch_id,
         user_id=ctx["user"].id,
     )
+    label = "Administrator" if require_admin_role else "Account"
     return {
         "ok": True,
-        "admin_id": admin_id,
+        "admin_id" if require_admin_role else "user_id": target_id,
         "account_status": "Blocked",
+        "blocked_by_super_admin": True,
         "revoked_sessions": revoked,
-        "message": f"Administrator '{target.full_name}' blocked and {revoked} session(s) revoked. Branch database intact.",
+        "message": f"{label} '{target.full_name}' blocked and {revoked} session(s) revoked. Branch database intact.",
     }
+
+
+def _unblock_target_account(
+    db: Session,
+    ctx: dict,
+    request: Request,
+    target_id: int,
+    reason_raw: Optional[str],
+    require_admin_role: bool,
+):
+    q = db.query(User).join(Role, User.role_id == Role.id).filter(User.id == target_id, User.deleted_at.is_(None))
+    if require_admin_role:
+        q = q.filter(Role.name.in_(ADMIN_ROLE_NAMES))
+    target = q.first()
+    if not target:
+        raise HTTPException(
+            status_code=404,
+            detail="Administrator not found." if require_admin_role else "User account not found.",
+        )
+
+    reason = _clean_reason(reason_raw, "Unblocked by Super Administrator")
+    target.is_active = True
+    target.account_status = "Active"
+    target.blocked_by_super_admin = False
+    target.suspended_until = None
+    target.status_reason = None
+    db.commit()
+
+    append_audit_log(
+        db,
+        "SUPER_ADMIN_UNBLOCKED_ADMIN" if require_admin_role else "SUPER_ADMIN_UNBLOCKED_USER",
+        {
+            "actor_email": ctx["user"].email,
+            "target_admin_id" if require_admin_role else "target_user_id": target_id,
+            "target_email": target.email,
+            "reason": reason,
+            "ip": request.client.host if request.client else "unknown",
+        },
+        branch_id=target.branch_id,
+        user_id=ctx["user"].id,
+    )
+    label = "Administrator" if require_admin_role else "Account"
+    return {
+        "ok": True,
+        "admin_id" if require_admin_role else "user_id": target_id,
+        "account_status": "Active",
+        "blocked_by_super_admin": False,
+        "message": f"{label} '{target.full_name}' unblocked.",
+    }
+
+
+def _suspend_target_account(
+    db: Session,
+    ctx: dict,
+    request: Request,
+    target_id: int,
+    payload: SuspendRequest,
+    require_admin_role: bool,
+):
+    if target_id == ctx["user"].id:
+        raise HTTPException(status_code=400, detail="You cannot suspend your own active administrator account.")
+
+    q = db.query(User).join(Role, User.role_id == Role.id).filter(User.id == target_id, User.deleted_at.is_(None))
+    if require_admin_role:
+        q = q.filter(Role.name.in_(ADMIN_ROLE_NAMES))
+    target = q.first()
+    if not target:
+        raise HTTPException(
+            status_code=404,
+            detail="Administrator not found." if require_admin_role else "User account not found.",
+        )
+
+    until = _parse_suspend_until(payload.duration_hours, payload.suspended_until)
+    reason = _clean_reason(payload.reason, "Temporarily suspended by Super Administrator")
+
+    target.is_active = False
+    target.account_status = "Suspended"
+    target.blocked_by_super_admin = True
+    target.suspended_until = until
+    target.status_reason = reason
+    revoked = _revoke_user_sessions(db, target_id)
+    db.commit()
+
+    append_audit_log(
+        db,
+        "SUPER_ADMIN_SUSPENDED_ADMIN" if require_admin_role else "SUPER_ADMIN_SUSPENDED_USER",
+        {
+            "actor_email": ctx["user"].email,
+            "target_admin_id" if require_admin_role else "target_user_id": target_id,
+            "target_email": target.email,
+            "suspended_until": until.isoformat(),
+            "revoked_sessions": revoked,
+            "reason": reason,
+            "ip": request.client.host if request.client else "unknown",
+        },
+        branch_id=target.branch_id,
+        user_id=ctx["user"].id,
+    )
+    label = "Administrator" if require_admin_role else "Account"
+    return {
+        "ok": True,
+        "admin_id" if require_admin_role else "user_id": target_id,
+        "account_status": "Suspended",
+        "blocked_by_super_admin": True,
+        "suspended_until": until.isoformat(),
+        "revoked_sessions": revoked,
+        "message": f"{label} '{target.full_name}' suspended until {until.isoformat()}.",
+    }
+
+
+@router.patch("/admins/{admin_id}/block")
+@router.post("/admins/{admin_id}/block")
+def block_admin(
+    admin_id: int,
+    request: Request,
+    payload: StatusReasonRequest = Body(default_factory=StatusReasonRequest),
+    ctx: dict = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    return _block_target_account(db, ctx, request, admin_id, payload.reason, True)
 
 
 @router.patch("/admins/{admin_id}/unblock")
@@ -447,36 +612,7 @@ def unblock_admin(
     ctx: dict = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
-    target = (
-        db.query(User)
-        .join(Role, User.role_id == Role.id)
-        .filter(User.id == admin_id, User.deleted_at.is_(None), Role.name.in_(ADMIN_ROLE_NAMES))
-        .first()
-    )
-    if not target:
-        raise HTTPException(status_code=404, detail="Administrator not found.")
-
-    reason = _clean_reason(payload.reason, "Unblocked by Super Administrator")
-    target.is_active = True
-    target.account_status = "Active"
-    target.suspended_until = None
-    target.status_reason = None
-    db.commit()
-
-    append_audit_log(
-        db,
-        "SUPER_ADMIN_UNBLOCKED_ADMIN",
-        {
-            "actor_email": ctx["user"].email,
-            "target_admin_id": admin_id,
-            "target_email": target.email,
-            "reason": reason,
-            "ip": request.client.host if request.client else "unknown",
-        },
-        branch_id=target.branch_id,
-        user_id=ctx["user"].id,
-    )
-    return {"ok": True, "admin_id": admin_id, "account_status": "Active", "message": f"Administrator '{target.full_name}' unblocked."}
+    return _unblock_target_account(db, ctx, request, admin_id, payload.reason, True)
 
 
 @router.patch("/admins/{admin_id}/suspend")
@@ -488,51 +624,43 @@ def suspend_admin(
     ctx: dict = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
-    if admin_id == ctx["user"].id:
-        raise HTTPException(status_code=400, detail="You cannot suspend your own active administrator account.")
+    return _suspend_target_account(db, ctx, request, admin_id, payload, True)
 
-    target = (
-        db.query(User)
-        .join(Role, User.role_id == Role.id)
-        .filter(User.id == admin_id, User.deleted_at.is_(None), Role.name.in_(ADMIN_ROLE_NAMES))
-        .first()
-    )
-    if not target:
-        raise HTTPException(status_code=404, detail="Administrator not found.")
 
-    until = _parse_suspend_until(payload.duration_hours, payload.suspended_until)
-    reason = _clean_reason(payload.reason, "Temporarily suspended by Super Administrator")
+@router.patch("/users/{user_id}/block")
+@router.post("/users/{user_id}/block")
+def block_user_account(
+    user_id: int,
+    request: Request,
+    payload: StatusReasonRequest = Body(default_factory=StatusReasonRequest),
+    ctx: dict = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    return _block_target_account(db, ctx, request, user_id, payload.reason, False)
 
-    target.is_active = False
-    target.account_status = "Suspended"
-    target.suspended_until = until
-    target.status_reason = reason
-    revoked = _revoke_user_sessions(db, admin_id)
-    db.commit()
 
-    append_audit_log(
-        db,
-        "SUPER_ADMIN_SUSPENDED_ADMIN",
-        {
-            "actor_email": ctx["user"].email,
-            "target_admin_id": admin_id,
-            "target_email": target.email,
-            "suspended_until": until.isoformat(),
-            "revoked_sessions": revoked,
-            "reason": reason,
-            "ip": request.client.host if request.client else "unknown",
-        },
-        branch_id=target.branch_id,
-        user_id=ctx["user"].id,
-    )
-    return {
-        "ok": True,
-        "admin_id": admin_id,
-        "account_status": "Suspended",
-        "suspended_until": until.isoformat(),
-        "revoked_sessions": revoked,
-        "message": f"Administrator '{target.full_name}' suspended until {until.isoformat()}.",
-    }
+@router.patch("/users/{user_id}/unblock")
+@router.post("/users/{user_id}/unblock")
+def unblock_user_account(
+    user_id: int,
+    request: Request,
+    payload: StatusReasonRequest = Body(default_factory=StatusReasonRequest),
+    ctx: dict = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    return _unblock_target_account(db, ctx, request, user_id, payload.reason, False)
+
+
+@router.patch("/users/{user_id}/suspend")
+@router.post("/users/{user_id}/suspend")
+def suspend_user_account(
+    user_id: int,
+    request: Request,
+    payload: SuspendRequest = Body(default_factory=SuspendRequest),
+    ctx: dict = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    return _suspend_target_account(db, ctx, request, user_id, payload, False)
 
 
 @router.post("/admins/{admin_id}/reset-password")
@@ -680,11 +808,16 @@ def delete_admin(
                 User.id == payload.reassign_to_admin_id,
                 User.deleted_at.is_(None),
                 User.is_active.is_(True),
+                User.account_status == "Active",
+                User.blocked_by_super_admin.is_(False),
             )
             .first()
         )
         if not replacement:
-            raise HTTPException(status_code=404, detail="Selected replacement administrator was not found or is inactive.")
+            raise HTTPException(
+                status_code=409,
+                detail="Selected replacement administrator was not found or is currently blocked/inactive.",
+            )
         ba_role = db.query(Role).filter(Role.name == "Branch Admin").first()
         replacement.branch_id = branch.id
         if ba_role:
@@ -948,6 +1081,8 @@ def update_branch(
         ba_role = db.query(Role).filter(Role.name == "Branch Admin").first()
         if not target or not ba_role:
             raise HTTPException(status_code=404, detail="Target user or Branch Admin role not found.")
+        if not target.is_active or target.account_status != "Active" or target.blocked_by_super_admin:
+            raise HTTPException(status_code=409, detail="Cannot assign a blocked or suspended account as Branch Admin.")
         target.branch_id = branch.id
         target.role_id = ba_role.id
 

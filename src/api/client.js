@@ -90,6 +90,13 @@ export async function apiFetch(path, options = {}) {
       (data && typeof data.error === 'string' && data.error) ||
       (data && typeof data.blockReason === 'string' && data.blockReason) ||
       `Request failed (${res.status}).`;
+    if (memoryAuthToken && (res.status === 401 || data?.lockedOut === true)) {
+      setAuthToken(null);
+      setTargetBranchId(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('leaklock:session-ended', { detail: { message: msg } }));
+      }
+    }
     throw new ApiError(msg, res.status, data);
   }
 
@@ -119,13 +126,21 @@ export async function downloadBinaryFile(path, fallbackFilename) {
   const res = await fetch(path, { headers, credentials: 'same-origin' });
   if (!res.ok) {
     let msg = `Download failed (${res.status}).`;
+    let errData = null;
     try {
-      const errData = await res.json();
+      errData = await res.json();
       if (errData?.error) msg = errData.error;
     } catch {
       // ignore non-json
     }
-    throw new ApiError(msg, res.status, null);
+    if (memoryAuthToken && (res.status === 401 || errData?.lockedOut === true)) {
+      setAuthToken(null);
+      setTargetBranchId(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('leaklock:session-ended', { detail: { message: msg } }));
+      }
+    }
+    throw new ApiError(msg, res.status, errData);
   }
   const blob = await res.blob();
   const disp = res.headers.get('Content-Disposition') || '';

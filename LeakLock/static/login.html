@@ -29,6 +29,13 @@
     import { apiRequest, setToken } from '/static/app.js';
     const form = document.getElementById('loginForm');
     const msg = document.getElementById('statusMsg');
+    const lockedReason = new URLSearchParams(window.location.search).get('locked');
+    if (lockedReason) {
+      const div = document.createElement('div');
+      div.className = 'notice err';
+      div.textContent = lockedReason;
+      msg.appendChild(div);
+    }
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       msg.innerHTML = '';
