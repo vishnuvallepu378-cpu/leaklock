@@ -48,6 +48,25 @@ export class ApiError extends Error {
 }
 
 export async function apiFetch(path, options = {}) {
+  const apiBaseUrl =
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) ||
+    '';
+  const isGitHubPages =
+    typeof window !== 'undefined' &&
+    window.location.hostname.endsWith('.github.io');
+
+  if (isGitHubPages && !apiBaseUrl) {
+    throw new ApiError(
+      'The Leak Lock backend API is not available on this GitHub Pages host. Deploy the Node server and set VITE_API_BASE_URL.',
+      404,
+      null
+    );
+  }
+
+  const requestUrl = apiBaseUrl
+    ? `${apiBaseUrl.replace(/\/$/, '')}${path}`
+    : path;
+
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -59,10 +78,10 @@ export async function apiFetch(path, options = {}) {
     headers.set('X-LeakLock-Branch-Id', String(activeTargetBranchId));
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(requestUrl, {
     ...options,
     headers,
-    credentials: 'same-origin',
+    credentials: apiBaseUrl ? 'include' : 'same-origin',
   });
 
   const text = await res.text();
