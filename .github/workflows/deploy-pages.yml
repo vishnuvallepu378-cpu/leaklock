@@ -47,7 +47,11 @@ jobs:
 
       - name: Verify build output
         working-directory: source
-        run: test -f dist/index.html
+        run: |
+          test -f dist/index.html
+          test -d dist/assets
+          ! grep -q 'src="/src/main.jsx"' dist/index.html
+          grep -q '/leaklock/assets/index-' dist/index.html
 
       - name: Add SPA fallback
         working-directory: source
