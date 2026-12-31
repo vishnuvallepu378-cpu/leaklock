@@ -49,6 +49,13 @@ async function startServer() {
       .split(',')
       .map((origin) => origin.trim())
       .filter(Boolean);
+    for (const origin of [
+      'http://127.0.0.1:3000',
+      'http://localhost:3000',
+      'https://vishnuvallepu378-cpu.github.io',
+    ]) {
+      if (!allowedOrigins.includes(origin)) allowedOrigins.push(origin);
+    }
     const origin = req.headers.origin;
     if (origin && allowedOrigins.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
