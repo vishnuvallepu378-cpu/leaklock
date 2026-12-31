@@ -52,6 +52,8 @@ async function startServer() {
     for (const origin of [
       'http://127.0.0.1:3000',
       'http://localhost:3000',
+      'http://127.0.0.1:8000',
+      'http://localhost:8000',
       'https://vishnuvallepu378-cpu.github.io',
     ]) {
       if (!allowedOrigins.includes(origin)) allowedOrigins.push(origin);
