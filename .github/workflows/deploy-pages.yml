@@ -43,7 +43,10 @@ jobs:
         env:
           VITE_BASE_PATH: /leaklock/
         run: npm run build
-          test -f dist/index.html
+
+      - name: Verify build output
+        working-directory: source
+        run: test -f dist/index.html
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
