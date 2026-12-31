@@ -48,6 +48,10 @@ jobs:
         working-directory: source
         run: test -f dist/index.html
 
+      - name: Add SPA fallback
+        working-directory: source
+        run: cp dist/index.html dist/404.html
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
