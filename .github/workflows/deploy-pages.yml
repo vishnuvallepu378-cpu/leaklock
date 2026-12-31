@@ -42,6 +42,7 @@ jobs:
         working-directory: source
         env:
           VITE_BASE_PATH: /leaklock/
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
         run: npm run build
 
       - name: Verify build output
